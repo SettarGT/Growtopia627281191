@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GT Core — Part 3 Test Mühiti</title>
+<title>GT Core — Part 4 Test Mühiti</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -14,8 +14,8 @@
     <div class="brand">
       <div class="brand-mark"></div>
       <div>
-        <h1>GT CORE <span class="ver">PART 3</span></h1>
-        <p>Toxum · calaq · böyümə · harvest — item DB xarici konfiqdə, RNG tam serverdə</p>
+        <h1>GT CORE <span class="ver">PART 4</span></h1>
+        <p>Kilidlər · atomik ticarət · mağaza · chat · qapılar — hamısı server-tərəfli</p>
       </div>
     </div>
 
@@ -40,6 +40,8 @@
       <p>· Oturum <b>JWT</b> tokeni ilə idarə olunur, brauzerdə saxlanılır</p>
       <p>· Cihaz kimliyi (HWID) avtomatik yaradılır və baza ilə əlaqələndirilir</p>
       <p>· Item datası <b>/items.json</b>-dən yüklənir — recompile lazım deyil</p>
+      <p>· Ticarət <b>atomik tranzaksiya</b> ilə — kəsintidə rollback</p>
+      <p>· Kilidlər O(1) zəncirlə yoxlanır · qapılar dünya keçidi verir</p>
     </div>
   </div>
 </div>
@@ -50,6 +52,7 @@
 <!-- ======================= HUD ======================= -->
 <div id="hud" class="hidden">
   <div class="hud-box">
+    <div class="hud-row"><span class="k">DÜNYA</span><span id="hWorld" class="v">–</span></div>
     <div class="hud-row"><span class="k">PING</span><span id="hPing" class="v">–</span></div>
     <div class="hud-row"><span class="k">SESSION</span><span id="hSess" class="v">–</span></div>
     <div class="hud-row"><span class="k">SERVER TICK</span><span id="hTick" class="v">–</span></div>
@@ -86,6 +89,10 @@
     <div class="hud-row"><span class="k">TOXUM</span><span class="v">boş xana + altında qatı blok</span></div>
     <div class="hud-row"><span class="k">CALAQ</span><span class="v">əkilmiş toxumun üstünə ikinci toxum (101+107→106!)</span></div>
     <div class="hud-row"><span class="k">LAVA</span><span class="v warn">zərər + itələmə!</span></div>
+    <div class="hud-row"><span class="k">ENTER</span><span class="v">chat yaz (/bc, /find, /trade)</span></div>
+    <div class="hud-row"><span class="k">L</span><span class="v">kilid paneli (icazələr)</span></div>
+    <div class="hud-row"><span class="k">QAPI</span><span class="v">üstünə düş / klikla → keç</span></div>
+    <div class="hud-row"><span class="k">I → MAĞAZA</span><span class="v">gems ilə WL al · compress</span></div>
     <div class="hud-row"><span class="k">STATUS</span><span class="v"><a href="/status" target="_blank">server paneli ↗</a></span></div>
   </div>
 </div>
@@ -95,6 +102,20 @@
 
 <!-- ======================= INVENTORY PANEL (Part 3) ======================= -->
 <div id="invPanel" class="inv-panel hidden"></div>
+
+<!-- ======================= PART 4 UI ======================= -->
+<!-- chat jurnalı + girişi -->
+<div id="chatLog" class="chat-log"></div>
+<input id="chatInput" class="chat-input hidden" maxlength="255" placeholder="mesaj /  /bc /find /trade /ping /help" spellcheck="false" autocomplete="off">
+
+<!-- ticarət pəncərəsi -->
+<div id="tradePanel" class="trade-panel hidden"></div>
+
+<!-- kilid paneli -->
+<div id="lockPanel" class="lock-panel hidden"></div>
+
+<!-- ümumi modal -->
+<div id="modal" class="modal hidden"></div>
 
 <!-- ======================= TOASTS (Part 3) ======================= -->
 <div id="toasts" class="toasts"></div>

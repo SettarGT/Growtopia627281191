@@ -36,7 +36,7 @@
 </head>
 <body>
 <h1>GT CORE — CANLI SERVER PANELİ <span class="live">● LIVE</span></h1>
-<div class="sub">Part 1 · Server-Authoritative MMO onurğası · <a href="/">test mühitinə qayıt →</a></div>
+<div class="sub">Part 1-4 · Server-Authoritative MMO onurğası · <a href="/">test mühitinə qayıt →</a></div>
 
 <div class="grid">
   <div class="panel">
@@ -85,6 +85,17 @@
     <div class="row"><span>Qəbul olunan place</span><b id="placeOK" class="ok">0</b></div>
     <div class="row"><span>Rədd olunan place</span><b id="placeRej" class="warn">0</b></div>
     <div class="row"><span>Rədd olunan punch (reach/vuruş)</span><b id="punchRej" class="warn">0</b></div>
+  </div>
+
+  <div class="panel">
+    <h2>Part 4: Kilid / Ticarət / Chat</h2>
+    <div class="row"><span>Kilid qoyuldu</span><b id="locksPlaced" class="ok">0</b></div>
+    <div class="row"><span>Kilid qırıldı</span><b id="locksBroken" class="ok">0</b></div>
+    <div class="row"><span>Uğurlu ticarət</span><b id="tradesDone" class="ok">0</b></div>
+    <div class="row"><span>Rollback-lənən ticarət</span><b id="tradesFailed" class="warn">0</b></div>
+    <div class="row"><span>Chat mesajı</span><b id="chatsSeen" class="ok">0</b></div>
+    <div class="row"><span>/bc broadcast</span><b id="broadcasts" class="ok">0</b></div>
+    <div class="row"><span>Dünya keçidi</span><b id="worldSwitches" class="ok">0</b></div>
   </div>
 </div>
 
@@ -176,6 +187,15 @@ async function tick() {
       $("placeOK").textContent = j.drops.places_ok.toLocaleString();
       $("placeRej").textContent = j.drops.places_rejected.toLocaleString();
       $("punchRej").textContent = j.drops.punches_rejected.toLocaleString();
+      if (j.part4) {
+        $("locksPlaced").textContent = j.part4.locks_placed.toLocaleString();
+        $("locksBroken").textContent = j.part4.locks_broken.toLocaleString();
+        $("tradesDone").textContent = j.part4.trades_done.toLocaleString();
+        $("tradesFailed").textContent = j.part4.trades_failed.toLocaleString();
+        $("chatsSeen").textContent = j.part4.chats.toLocaleString();
+        $("broadcasts").textContent = j.part4.broadcasts.toLocaleString();
+        $("worldSwitches").textContent = j.part4.world_switches.toLocaleString();
+      }
     }
     $("worlds").innerHTML = w || "<div class='row'><span>heç bir dünya yüklü deyil</span></div>";
     $("saves").textContent = `${j.saves.total} / ${j.saves.last_ms} ms`;

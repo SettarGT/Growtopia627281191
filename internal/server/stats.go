@@ -32,16 +32,16 @@ type stats struct {
 	mu      sync.Mutex
 	history []rateSample // last 120 seconds, for the status sparkline
 
-	sampleMu    sync.Mutex
-	lastTotals  totalsSnapshot
+	sampleMu   sync.Mutex
+	lastTotals totalsSnapshot
 }
 
 type totalsSnapshot struct {
-	t              time.Time
-	packetsIn      uint64
-	packetsOut     uint64
-	bytesIn        uint64
-	bytesOut       uint64
+	t          time.Time
+	packetsIn  uint64
+	packetsOut uint64
+	bytesIn    uint64
+	bytesOut   uint64
 }
 
 type rateSample struct {
@@ -104,30 +104,31 @@ func (st *stats) historyCopy() []rateSample {
 
 // StatusJSON is the payload of GET /status.json.
 type StatusJSON struct {
-	Uptime        string           `json:"uptime"`
-	Sessions      int              `json:"sessions"`
-	OnlinePresence int             `json:"online_presence"`
-	Storage       string           `json:"storage"`
-	PpsIn         int64            `json:"ppsin"`
-	PpsOut        int64            `json:"ppsout"`
-	KBsIn         float64          `json:"kbsin"`
-	KBsOut        float64          `json:"kbsout"`
-	PacketsIn     uint64           `json:"packets_in_total"`
-	PacketsOut    uint64           `json:"packets_out_total"`
-	LoginsOK      uint64           `json:"logins_ok"`
-	LoginsFail    uint64           `json:"logins_fail"`
-	Kicks         map[string]uint64 `json:"kicks"`
-	Malformed     uint64           `json:"malformed_packets"`
-	Spoofed       uint64           `json:"spoofed_packets"`
-	DroppedUDP    uint64           `json:"dropped_udp"`
-	Worlds        []worldInfo      `json:"worlds"`
-	Saves         saveInfo         `json:"saves"`
-	Drops         dropInfo         `json:"drops"`
-	Plants        plantInfo        `json:"plants"`
-	SessionList   []SessionView    `json:"session_list"`
-	RecentLogs    []string         `json:"recent_logs"`
-	Runtime       runtimeInfo      `json:"runtime"`
-	History       []rateSample     `json:"history"`
+	Uptime         string            `json:"uptime"`
+	Sessions       int               `json:"sessions"`
+	OnlinePresence int               `json:"online_presence"`
+	Storage        string            `json:"storage"`
+	PpsIn          int64             `json:"ppsin"`
+	PpsOut         int64             `json:"ppsout"`
+	KBsIn          float64           `json:"kbsin"`
+	KBsOut         float64           `json:"kbsout"`
+	PacketsIn      uint64            `json:"packets_in_total"`
+	PacketsOut     uint64            `json:"packets_out_total"`
+	LoginsOK       uint64            `json:"logins_ok"`
+	LoginsFail     uint64            `json:"logins_fail"`
+	Kicks          map[string]uint64 `json:"kicks"`
+	Malformed      uint64            `json:"malformed_packets"`
+	Spoofed        uint64            `json:"spoofed_packets"`
+	DroppedUDP     uint64            `json:"dropped_udp"`
+	Worlds         []worldInfo       `json:"worlds"`
+	Saves          saveInfo          `json:"saves"`
+	Drops          dropInfo          `json:"drops"`
+	Plants         plantInfo         `json:"plants"`
+	Part4          part4Info         `json:"part4"`
+	SessionList    []SessionView     `json:"session_list"`
+	RecentLogs     []string          `json:"recent_logs"`
+	Runtime        runtimeInfo       `json:"runtime"`
+	History        []rateSample      `json:"history"`
 }
 
 type worldInfo struct {
@@ -142,10 +143,10 @@ type worldInfo struct {
 }
 
 type dropInfo struct {
-	Spawned        int64 `json:"spawned"`
-	Picked         int64 `json:"picked"`
-	PlacesOK       int64 `json:"places_ok"`
-	PlacesRejected int64 `json:"places_rejected"`
+	Spawned         int64 `json:"spawned"`
+	Picked          int64 `json:"picked"`
+	PlacesOK        int64 `json:"places_ok"`
+	PlacesRejected  int64 `json:"places_rejected"`
 	PunchesRejected int64 `json:"punches_rejected"`
 }
 
@@ -153,6 +154,16 @@ type plantInfo struct {
 	Planted   int64 `json:"planted"`
 	Spliced   int64 `json:"spliced"`
 	Harvested int64 `json:"harvested"`
+}
+
+type part4Info struct {
+	LocksPlaced   int64 `json:"locks_placed"`
+	LocksBroken   int64 `json:"locks_broken"`
+	TradesDone    int64 `json:"trades_done"`
+	TradesFailed  int64 `json:"trades_failed"`
+	Chats         int64 `json:"chats"`
+	Broadcasts    int64 `json:"broadcasts"`
+	WorldSwitches int64 `json:"world_switches"`
 }
 
 type saveInfo struct {

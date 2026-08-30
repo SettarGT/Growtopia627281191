@@ -1,4 +1,8 @@
-# PROTOKOL SPESİFİKASİYASI (v3)
+# PROTOKOL SPESİFİKASİYASI (v4)
+
+> **v4 = v3 + Part 4**: kilidlər, atomik ticarət, mağaza/compress, chat,
+> qapılar və dünya keçidi. Aşağıda v3 paketləri olduğu kimi, yeni v4
+> paketləri isə «(Part 4)» etiketi ilə verilir.
 
 Binar, bayt-səviyyəsində, **little-endian**. Hər paket ≤ 1400 bayt (bir UDP
 datagramı). Stringlər: `[u8 uzunluq][baytlar UTF-8]`. Blok id-ləri 1 bayt,
@@ -7,6 +11,14 @@ item id-ləri (Part 3-dən) **u16**.
 Brauzer klienti WebSocket (binary frame) ilə, native klientlər saf UDP ilə
 eyni paketləri göndərir. UDP-də identifikasiya üçün hər oyun paketində
 `sessionId` daşınır (server yoxlayır — spoof qoruması).
+
+**v4 dəyişiklikləri (Part 4):** login versiyası 4; yeni C2S paketləri
+CHAT(0x08), TRADE_REQ/OFFER/ACCEPT/CANCEL(0x09-0x0C), LOCK_MANAGE(0x0D),
+DOOR_SET/ENTER(0x0E/0x0F), SWITCH_WORLD(0x10), STORE_BUY(0x11),
+COMPRESS(0x12); yeni S2C paketləri CHAT_MSG(0x8F), TRADE_INVITE(0x90),
+TRADE_STATE(0x91), TRADE_END(0x92), LOCK_INFO(0x93), TILE_DENY(0x94),
+DOOR_INFO(0x95); NOTIFY kodları 8-14; dünya blob-u v4 (kilid+qapı
+bölmələri). v3 klientlər versiya uyuşmazlığı ilə rədd edilir.
 
 **v3 dəyişiklikləri (Part 3):** login versiyası 3; item id-lər hər yerdə
 **u16** (PLACE, DROP_ITEM, DROP_SPAWN, INVENTORY slotları); INVENTORY slotlu
@@ -70,6 +82,74 @@ overlay boş + altında qatı blok). Nəticə PLANT_UPDATE + NOTIFY ilə bildiri
 [u32 sessionId][u32 seq][u16 itemID][u8 count]
 ```
 
+### 0x08 CHAT — chat mesajı / komanda (Part 4 §5)
+```
+[u32 sess][str mətn (max 256)]
+```
+Komandalar: `/ping`, `/respawn`, `/find <ad>`, `/trade <ad>`, `/bc <mesaj>`,
+`/help`. `/bc` gems xərcləyir (`broadcast_cost`, standart 50).
+
+### 0x09 TRADE_REQ — ticarət təklifi göndər / dəvəti qəbul et (Part 4 §4)
+```
+[u32 sess][u32 hədəfEntityID]
+```
+Qarşı tərəf onsuz da səni dəvət edibsə, bu paket dəvəti **QƏBUL** edir
+(iki AddNotAllowed istiqamətli handshake).
+
+### 0x0A TRADE_OFFER — təklifi dəyiş (yalnız Offer mərhələsində)
+```
+[u32 sess][u8 əməliyyat][u16 itemID][u16 say]
+```
+əməliyyat: 0=əlavə, 1=çıxar, 2=hamısını təmizlə. **Hər dəyişiklikdə hər iki
+tərəfin Accept-i sıfırlanır** (TDD §4).
+
+### 0x0B TRADE_ACCEPT — mərhələni təsdiqlə
+```
+[u32 sess][u8 mərhələ]   # 0 = Offer qəbulu, 1 = son "DO YOU AGREE?"
+```
+
+### 0x0C TRADE_CANCEL — ticarəti ləğv et
+```
+[u32 sess]
+```
+
+### 0x0D LOCK_MANAGE — kilid access listini idarə et (yalnız sahib)
+```
+[u32 sess][u16 tx][u16 ty][u8 əməliyyat][str istifadəçiAdı]
+```
+əməliyyat: 1=icazə ver, 2=icazəni ləğv et.
+
+### 0x0E DOOR_SET — qapı atributlarını təyin et (Part 4 §6)
+```
+[u32 sess][u16 tx][u16 ty][str hədəfDünya][str qapıID][str şifrə]
+```
+
+### 0x0F DOOR_ENTER — qapıdan keç
+```
+[u32 sess][u16 tx][u16 ty][str şifrə]
+```
+Keçid → yeni `LOGIN_OK` + `WORLD_DATA`; şifrəli qapı → `DOOR_INFO`;
+əsas qapı / atributsuz qapı → `DOOR_INFO`; yanlış şifrə → `NOTIFY(13)`.
+
+### 0x10 SWITCH_WORLD — başqa dünyaya keç (əsas qapı paneli)
+```
+[u32 sess][str dünyaAdı]
+```
+
+### 0x11 STORE_BUY — mağazadan gems ilə alış (Part 4 §3)
+```
+[u32 sess][u16 itemID][u16 say]   # qiymət item DB `store` bölməsindən
+```
+
+### 0x12 COMPRESS — valyuta compress / decompress
+```
+[u32 sess][u16 itemID][u8 əməliyyat][u16 say]
+```
+əməliyyat 0=pack (say×packs_count ədəd → say ədəd packs_into),
+1=unpack (əksinə). Zəncir: 100 WL→1 DL, 100 DL→1 BGL.
+
+---
+
 ## S2C (server → klient)
 
 ### 0x81 LOGIN_OK
@@ -119,12 +199,16 @@ blockId≠0 → klientin proqnozu RƏDD edildi, blok bu id ilə yerinə qayıdı
 ### 0x87 WORLD_DATA — qoşulanda tam dünya (zlib blob)
 ```
 [str worldName][u16 w][u16 h][zlib: blob v3]
-blob v3: [u16 w][u16 h][u8 layerSayı=3][fg w*h][bg w*h][overlay w*h]
+blob v4: [u16 w][u16 h][u8 layerSayı=3][fg w*h][bg w*h][overlay w*h]
          [u16 plantSayı]×{[u16 tx][u16 ty][u16 itemID][u32 plantedAtSec][u32 harvestAtSec]}
+         [u16 kilidSayı]×{[u16 tx][u16 ty][u16 item][u64 sahibID]
+                           [str sahibAdı][u8 n]×{[str icazə]}}
+         [u16 qapıSayı]×{[u16 tx][u16 ty][str hədəf][str qapıID][str şifrə]
+                         [u64 sahibID][str sahibAdı]}
 ```
 Blob-un bazada saxlanan formada olması ilə EYNİdir (Binary Blobbing).
-Köhnə v2 (plantsız) və v1 (tək layer) blob-lar uzunluq fərqi ilə tanınıb
-avtomatik v3-ə miqrasiya olunur. Klient böyümə faizini
+Köhnə v1/v2/v3 blob-lar uzunluq fərqi ilə tanınıb avtomatik v4-ə
+miqrasiya olunur (kilid/qapı bölmələri boş qalır). Klient böyümə faizini
 `(now − plantedAt) / (harvestAt − plantedAt)` ilə ÖZÜ hesablayır.
 
 ### 0x88 TILE_DAMAGE — çat vəziyyəti (broadcast)
@@ -166,12 +250,65 @@ klient saat fərqini (skew) bununla hesablayır. `flags` bitləri:
 1=splice (calaq effekti), 2=harvest (yığım effekti). Join-də mövcud bitkilərin
 hər biri üçün göndərilir (blob-dakı plantedAt saxlanmaqla).
 
-### 0x8E NOTIFY — klient bildirişi (toast, Part 3)
+### 0x8E NOTIFY — klient bildirişi (toast, Part 3 + Part 4)
 ```
 [u8 kod]
 kod: 1=inventar doludur, 2=toxumlar qarışmır, 3=artıq böyüyür,
-     4=torpaq yoxdur, 5=əkildi, 6=calaq oldu, 7=yığıldı
+     4=torpaq yoxdur, 5=əkildi, 6=calaq oldu, 7=yığıldı,
+     8=kilidlidir (icazən yoxdur), 9=ticarət üçün yer yoxdur,
+     10=chat rədd edildi, 11=gems çatmır, 12=item çatmır,
+     13=qapı şifrəsi yanlış, 14=hədəf dünya doludur/mövcud deyil
 ```
+
+### 0x8F CHAT_MSG (Part 4 §5)
+```
+[u32 entityID][str ad][str mətn][u8 növ]
+```
+növ: 0=lokal (eyni dünya + ~20 tile radius + speech bubble), 1=`/bc`
+broadcast (bütün server), 2=sistem cavabı (/ping, /find, xətalar).
+
+### 0x90 TRADE_INVITE — sənə ticarət təklifi gəldi (Part 4 §4)
+```
+[u32 gələnEntityID][str gələnAd]
+```
+Klientdə «Qəbul / Ləğv» modalı açılır; qəbul = əks `TRADE_REQ`.
+
+### 0x91 TRADE_STATE — ticarət pəncərəsinin tam vəziyyəti
+```
+[u8 mərhələ][str tərəfdaşAdı][u8 sənQəbul][u8 oQəbul]
+[u8 n]×{[u16 itemID][u16 say]}        # sənin təklifin
+[u8 m]×{[u16 itemID][u16 say]}        # tərəfdaşın təklifi
+```
+mərhələ: 0=Offer (itemlər dəyişə bilər), 1=Lock (dondurulub +
+"DO YOU AGREE?"). Maksimum 10 item növü / tərəf.
+
+### 0x92 TRADE_END — ticarət bitdi
+```
+[u8 nəticə]   # 0=uğurlu, 1=ləğv, 2=tərəfdaş çıxdı (rollback), 3=xəta (rollback)
+```
+Hər nəticədə iştirakçılara cari `INVENTORY` də göndərilir (resync).
+
+### 0x93 LOCK_INFO — kilid məlumatı (Part 4 §1)
+```
+[u16 tx][u16 ty][u16 kilidItem][str sahib][u8 n]×{[str ad]}
+```
+kilidItem=0 → kilid silindi (sahibi qırdı). Qoyulanda hamıya broadcast,
+join-də mövcud kilidlər üçün göndərilir.
+
+### 0x94 TILE_DENY — icazəsiz əməliyyat rəddi
+```
+[u16 tx][u16 ty][u8 səbəb]   # 0 = kilidli
+```
+Klient proqnozunu geri alır və qırmızı **X "punch effect"** göstərir.
+
+### 0x95 DOOR_INFO — qapı atributları (Part 4 §6)
+```
+[u16 tx][u16 ty][str hədəfDünya][str qapıID][u8 şifrəli][u8 sahibinki]
+```
+sahibinki=1 → redaktə paneli; şifrəli=1 → şifrə modalı; hədəf boş +
+sahibinki=0 → dünya seçim paneli (əsas qapı).
+
+---
 
 ## Blok / item ID-ləri (Part 3)
 ```
@@ -210,6 +347,17 @@ server startup-da RAM-a yükləyir — yeni əşya üçün recompile lazım deyi
 - Blok zədəsi 5 saniyə toxunulmazsa sıfırlanır (hamıya TILE_DAMAGE 0).
 - Drop fizikası: cazibə + 40px maqnit + 22px pickup, 1 saat sonra despawn.
 - Dünya: 100×60 tile, 3 layer, bedrock çərçivə (alt sətir + yan sütunlar).
+- Kilid sahələri (Part 4): Small 5×5, Big 11×11, Huge 21×21 (mərkəz = kilid
+  xanası), World Lock bütün dünya. **WL qoyulanda kiçik kilidlər pasivləşir.**
+- Hər punch/place O(1) zəncirlə yoxlanır (`lockGrid` hash → owner/access);
+  rədd → TILE_DENY + NOTIFY(8), yalnız sahib öz kilidini qıra bilər.
+- Ticarət (Part 4): verify-then-transfer — hər iki son təsdiq alındığı
+  millisaniyədə TƏK atomik tranzaksiya; disconnect → rollback (item
+  itkisi/kopyalanma struktural olaraq mümkün deyil).
+- Qapı (Part 4): şifrəni yalnız sahib şifrəsiz keçir; Door_ID ilə hədəf
+  dünyada cütləşən qapı yanında spawn olunur; keçid köhnə otağı sync
+  saxlayır (World Router).
+- Chat (Part 4): cooldown 300ms; /bc qiyməti `broadcast_cost` (gems).
 
 ## Nümunə ölçülər
 | Paket | Bayt |
@@ -223,3 +371,9 @@ server startup-da RAM-a yükləyir — yeni əşya üçün recompile lazım deyi
 | PLANT_UPDATE | 14 |
 | NOTIFY | 2 |
 | INVENTORY (6 slot) | 3 + 6×4 = 27 |
+| CHAT (10 simvol) | 16 |
+| TRADE_REQ / TRADE_ACCEPT | 9 / 6 |
+| TRADE_STATE (hər tərəf 1 item) | ~22 |
+| LOCK_INFO (2 icazə) | ~26 |
+| TILE_DENY | 6 |
+| STORE_BUY / COMPRESS | 9 / 10 |

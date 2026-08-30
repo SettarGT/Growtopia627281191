@@ -14,16 +14,28 @@
 "use strict";
 
 /* ------------------------------ protocol ---------------------------------- */
-const PROTO_VER = 3;
-const C2S = { LOGIN: 0x01, INPUT: 0x02, PING: 0x03, PUNCH: 0x04, LOGOUT: 0x05, PLACE: 0x06, DROP_ITEM: 0x07 };
+const PROTO_VER = 4;
+const C2S = { LOGIN: 0x01, INPUT: 0x02, PING: 0x03, PUNCH: 0x04, LOGOUT: 0x05, PLACE: 0x06, DROP_ITEM: 0x07,
+  CHAT: 0x08, TRADE_REQ: 0x09, TRADE_OFFER: 0x0A, TRADE_ACCEPT: 0x0B, TRADE_CANCEL: 0x0C,
+  LOCK_MANAGE: 0x0D, DOOR_SET: 0x0E, DOOR_ENTER: 0x0F, SWITCH_WORLD: 0x10, STORE_BUY: 0x11, COMPRESS: 0x12 };
 const S2C = {
   LOGIN_OK: 0x81, LOGIN_FAIL: 0x82, SNAPSHOT: 0x83, PONG: 0x84, BLOCK: 0x85, KICK: 0x86, WORLD: 0x87,
   TILE_DMG: 0x88, DROP_SPAWN: 0x89, DROP_REMOVE: 0x8A, INVENTORY: 0x8B, EFFECT: 0x8C,
   PLANT: 0x8D, NOTIFY: 0x8E,
+  CHAT: 0x8F, TRADE_INVITE: 0x90, TRADE_STATE: 0x91, TRADE_END: 0x92,
+  LOCK_INFO: 0x93, TILE_DENY: 0x94, DOOR_INFO: 0x95,
 };
 const NOTIFY = {
   INV_FULL: 1, NO_MIX: 2, GROWING: 3, NO_GROUND: 4, PLANTED: 5, SPLICED: 6, HARVESTED: 7,
+  LOCKED: 8, TRADE_NO_ROOM: 9, BAD_CHAT: 10, NO_GEMS: 11, NO_ITEMS: 12, WRONG_PASS: 13, WORLD_FULL: 14,
 };
+// Part 4 sabitləri (server protokol.go ilə eyni)
+const LOCK = { ADD: 1, REMOVE: 2 };
+const TRADE_OFFER = { ADD: 0, REMOVE: 1, CLEAR: 2 };
+const TRADE_PHASE = { OFFER: 0, LOCK: 1 };
+const TRADE_RESULT = { DONE: 0, CANCELLED: 1, PARTNER_LEFT: 2, ERROR: 3 };
+const CHAT_KIND = { LOCAL: 0, BROADCAST: 1, SYSTEM: 2 };
+const BLOCK_DOOR = 6, BLOCK_DOOR_PLC = 8;
 const PLANT_FLAG = { SPLICE: 1, HARVEST: 2 };
 const INPUT = { LEFT: 1, RIGHT: 2, JUMP: 4, DOWN: 8 };
 const LAYER = { FG: 0, BG: 1, OVERLAY: 2 };
@@ -82,6 +94,8 @@ async function loadItemDB() {
     const r = await fetch("/items.json");
     const j = await r.json();
     S_ITEMS.maxSlots = j.max_slots || 16;
+    S_ITEMS.store = j.store || {};
+    S_ITEMS.broadcastCost = j.broadcast_cost || 50;
     for (const it of j.items || []) S_ITEMS.items.set(it.id, it);
     S_ITEMS.ready = true;
   } catch (e) { console.warn("items.json yüklənmədi, blok fallback:", e); }
@@ -182,10 +196,12 @@ async function inflateWorld(u8) {
     ];
     const world = new GameWorld(w, h, layers);
     const plants = [];
+    const locks = [];
+    const doors = [];
     let o = 5 + 3 * area;
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     if (buf.length >= o + 2) {
       const n = buf[o] | (buf[o + 1] << 8); o += 2;
-      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
       for (let i = 0; i < n && o + 14 <= buf.length; i++, o += 14) {
         plants.push({
           tx: dv.getUint16(o, true), ty: dv.getUint16(o + 2, true),
@@ -194,11 +210,43 @@ async function inflateWorld(u8) {
         });
       }
     }
-    return { world, plants };
+    // v4 bölməsi: kilidlər + qapılar (blob-da varsa)
+    const bstr = (off) => {
+      const n = buf[off]; const s2 = new TextDecoder().decode(buf.subarray(off + 1, off + 1 + n));
+      return [s2, off + 1 + n];
+    };
+    if (buf.length >= o + 2) {
+      const n = buf[o] | (buf[o + 1] << 8); o += 2;
+      for (let i = 0; i < n && o + 14 <= buf.length; i++) {
+        const tx = dv.getUint16(o, true), ty = dv.getUint16(o + 2, true);
+        const item = dv.getUint16(o + 4, true);
+        o += 14; // tx,ty,item + u64 ownerID
+        let owner = ""; [owner, o] = bstr(o);
+        let an = 0; if (o < buf.length) { an = buf[o]; o += 1; }
+        const access = [];
+        for (let j = 0; j < an && o < buf.length; j++) { let a = ""; [a, o] = bstr(o); access.push(a); }
+        locks.push({ tx, ty, item, owner, access });
+      }
+    }
+    if (buf.length >= o + 2) {
+      const n = buf[o] | (buf[o + 1] << 8); o += 2;
+      for (let i = 0; i < n && o + 4 <= buf.length; i++) {
+        const tx = dv.getUint16(o, true), ty = dv.getUint16(o + 2, true);
+        o += 4;
+        let target = "", doorID = "", pass = "";
+        [target, o] = bstr(o);
+        [doorID, o] = bstr(o);
+        [pass, o] = bstr(o);
+        o += 8; // ownerID u64
+        let ownerName = ""; [ownerName, o] = bstr(o);
+        doors.push({ tx, ty, target, doorID, hasPass: pass !== "", ownerName });
+      }
+    }
+    return { world, plants, locks, doors };
   }
   // v1 (Part 1): [w][h][fg] — miqrasiya: köhnə tile-lar FG olur
   if (buf.length === 4 + area) {
-    return { world: new GameWorld(w, h, [buf.slice(4), new Uint8Array(area), new Uint8Array(area)]), plants: [] };
+    return { world: new GameWorld(w, h, [buf.slice(4), new Uint8Array(area), new Uint8Array(area)]), plants: [], locks: [], doors: [] };
   }
   throw new Error("dünya blob formatı tanınmadı (" + buf.length + " bayt, " + w + "x" + h + ")");
 }
@@ -248,6 +296,18 @@ const S = {
   hacks: { speed: false, punch: false },
   keys: {},
   running: false,
+
+  // --- Part 4 v4 ---
+  worldName: "",
+  locks: new Map(),      // "tx,ty" -> {tx,ty,item,owner,access:[]} (LockInfo)
+  doorAttrs: new Map(),  // "tx,ty" -> {target,doorID,hasPass,owner}
+  bubbles: new Map(),    // entityId -> {text, t}
+  chatLog: [],           // son 30 mesaj {name,text,kind,t}
+  trade: null,           // {phase, partner, youAcc, theyAcc, youItems, theyItems}
+  tradeInviteFrom: null, // {entity, name}
+  lastDoorTile: "",      // auto-enter cooldown açarı
+  lastDoorAt: 0,
+  lockPanel: null,       // açıq kilid paneli kilidi {tx,ty}
 };
 
 function getHWID() {
@@ -340,6 +400,7 @@ async function handlePacket(u8) {
       S.username = $("username").value.trim() || localStorage.getItem("gt_username") || "";
       const spawnX = r.i16(), spawnY = r.i16();
       const worldName = r.str(32);
+      S.worldName = worldName;
       S.simRate = r.u16() || 30;
       S.snapshotEvery = r.u16() || 1;
       S.simDT = 1 / S.simRate;
@@ -350,6 +411,10 @@ async function handlePacket(u8) {
       S.dmg.clear(); S.pendingBreak.clear(); S.drops.clear();
       S.inv = new Map(); S.hotbar = []; S.hotSel = 0;
       S.plants.clear(); S.invSlots = []; S.fx = [];
+      // Part 4: dünya dəyişdi → kilid/qapı/ticarət vəziyyəti sıfırlanır
+      S.locks.clear(); S.doorAttrs.clear(); S.bubbles.clear();
+      closeTradeUI(); closeLockPanel(); hideModal();
+      S.lastDoorTile = "";
 
       localStorage.setItem("gt_token", S.token);
       localStorage.setItem("gt_username", S.username);
@@ -461,6 +526,59 @@ async function handlePacket(u8) {
       if (effect === 1 && ent === S.sessionID) S.hurtFlash = performance.now();
       break;
     }
+    case S2C.CHAT: {
+      const r = new R(u8); r.u8();
+      const ent = r.u32(), name = r.str(16), text = r.str(256), kind = r.u8();
+      onChatMsg({ ent, name, text, kind });
+      break;
+    }
+    case S2C.TRADE_INVITE: {
+      const r = new R(u8); r.u8();
+      const ent = r.u32(), name = r.str(16);
+      showTradeInvite(ent, name);
+      break;
+    }
+    case S2C.TRADE_STATE: {
+      const r = new R(u8); r.u8();
+      const phase = r.u8(), partner = r.str(16), ya = r.u8(), ta = r.u8();
+      const youItems = [], theyItems = [];
+      let n = r.u8();
+      for (let i = 0; i < n; i++) youItems.push({ item: r.u16(), count: r.u16() });
+      n = r.u8();
+      for (let i = 0; i < n; i++) theyItems.push({ item: r.u16(), count: r.u16() });
+      onTradeState({ phase, partner, youAcc: ya, theyAcc: ta, youItems, theyItems });
+      break;
+    }
+    case S2C.TRADE_END: {
+      const r = new R(u8); r.u8();
+      onTradeEnd(r.u8());
+      break;
+    }
+    case S2C.LOCK_INFO: {
+      const r = new R(u8); r.u8();
+      const tx = r.u16(), ty = r.u16(), item = r.u16();
+      const owner = r.str(16);
+      const n = r.u8();
+      const access = [];
+      for (let i = 0; i < n; i++) access.push(r.str(16).toLowerCase());
+      onLockInfo({ tx, ty, item, owner, access });
+      break;
+    }
+    case S2C.TILE_DENY: {
+      const r = new R(u8); r.u8();
+      const tx = r.u16(), ty = r.u16();
+      r.u8(); // reason (0 = locked)
+      onTileDeny(tx, ty);
+      break;
+    }
+    case S2C.DOOR_INFO: {
+      const r = new R(u8); r.u8();
+      const tx = r.u16(), ty = r.u16();
+      const target = r.str(20), doorID = r.str(24);
+      const hasPass = r.u8(), owned = r.u8();
+      onDoorInfo({ tx, ty, target, doorID, hasPass, owned });
+      break;
+    }
     case S2C.KICK: {
       const r = new R(u8); r.u8();
       const code = r.u8(), msg = r.str(128);
@@ -531,6 +649,13 @@ const NOTIFY_MSG = {
   [NOTIFY.PLANTED]: ["Toxum əkildi 🌱", "ok"],
   [NOTIFY.SPLICED]: ["Calaq uğurlu! Yeni toxum böyüyür ✨", "ok"],
   [NOTIFY.HARVESTED]: ["Ağac yığıldı! 🍎", "ok"],
+  [NOTIFY.LOCKED]: ["Bu ərazi kilidlidir — icazən yoxdur 🔒", "warn"],
+  [NOTIFY.TRADE_NO_ROOM]: ["Tərəfdaşın inventarı doludur", "warn"],
+  [NOTIFY.BAD_CHAT]: ["Mesaj göndərilə bilmədi (spam/boş)", "warn"],
+  [NOTIFY.NO_GEMS]: ["Kifayət qədər gems yoxdur 💎", "warn"],
+  [NOTIFY.NO_ITEMS]: ["Kifayət qədəd item yoxdur", "warn"],
+  [NOTIFY.WRONG_PASS]: ["Qapı şifrəsi yanlışdır", "warn"],
+  [NOTIFY.WORLD_FULL]: ["Hədəf dünya doludur/mövcud deyil", "warn"],
 };
 
 function showNotify(code) {
@@ -600,6 +725,12 @@ function punchTile(tx, ty) {
     if (!inReach(tx, ty) && !S.hacks.punch) return;
     lastPunchSent = nowMs;
     send(new W(C2S.PUNCH).u32(S.sessionID).u32(++S.seq).u16(tx).u16(ty).u8(LAYER.FG).pkt());
+    return;
+  }
+  // --- Part 4: qapı xanasına klik → qapını ISTIFADƏ et (vurma) ---
+  if (S.world.tile(LAYER.FG, tx, ty) === BLOCK_DOOR_PLC ||
+      S.world.tile(LAYER.OVERLAY, tx, ty) === BLOCK_DOOR) {
+    if (nowMsDoorOk()) sendDoorEnter(tx, ty, "");
     return;
   }
   // layer seçimi: FG-də qırılabilən blok varsa ona vur, yoxsa BG divarına
@@ -704,7 +835,26 @@ function renderInvPanel() {
       <span class="cnt">${slot.count > 1 ? slot.count : ""}</span>
     </div>`;
   }
-  html += `</div><div class="inv-note">klik: seç · Q: at · sağ klik: qoy/ək</div>`;
+  html += `</div>`;
+  // Part 4: compress (packs_into) düymələri
+  html += `<div class="inv-p4bar">`;
+  for (const [id, def] of S_ITEMS.items) {
+    if (!def.packs_into || !def.packs_count) continue;
+    const have = S.inv.get(id) || 0;
+    const tgt = S_ITEMS.items.get(def.packs_into);
+    html += `<button class="inv-btn pack" data-pack="${id}" ${have < def.packs_count ? "disabled" : ""}>${def.packs_count}× ${def.name} → 1× ${tgt ? tgt.name : "?"}</button>`;
+  }
+  for (const [id, def] of S_ITEMS.items) {
+    if (def.type !== "lock") continue;
+    for (const [sid, sdef] of S_ITEMS.items) {
+      if (sdef.packs_into !== id || !sdef.packs_count) continue;
+      const have = S.inv.get(id) || 0;
+      html += `<button class="inv-btn unpack" data-unpack="${id}|${sid}" ${have < 1 ? "disabled" : ""}>1× ${def.name} → ${sdef.packs_count}× ${sdef.name}</button>`;
+    }
+  }
+  html += `<button class="inv-btn store" id="btnStore">💎 MAĞAZA</button>`;
+  html += `</div>`;
+  html += `<div class="inv-note">klik: seç · Q: at · sağ klik: qoy/ək · ENTER: chat · L: kilid paneli</div>`;
   el.innerHTML = html;
 }
 
@@ -767,6 +917,7 @@ function loop(now) {
     acc -= S.simDT; steps++;
   }
   expirePredictions();
+  checkDoorOverlap();
 
   // --- ping + hud ---
   pingTimer += dtReal;
@@ -783,6 +934,7 @@ function loop(now) {
 
 function readInput() {
   let m = 0;
+  if (chatInputFocused()) { return 0; }
   if (S.keys["a"] || S.keys["arrowleft"]) m |= INPUT.LEFT;
   if (S.keys["d"] || S.keys["arrowright"]) m |= INPUT.RIGHT;
   if (S.keys["w"] || S.keys[" "] || S.keys["arrowup"]) m |= INPUT.JUMP;
@@ -847,6 +999,9 @@ function draw(now) {
     }
   }
 
+  // 1.5) Part 4: kilid sahələri (rəngli örtük + kənar)
+  drawLockAreas();
+
   // 2) foreground bloklar + lava + çatlar
   const lavaT = now / 280;
   for (let ty = ty0; ty <= ty1; ty++) {
@@ -855,6 +1010,7 @@ function draw(now) {
       if (id === 0) continue;
       const px = tx * TILE, py = ty * TILE;
       const def = blockDef(id);
+      if (id === BLOCK_DOOR_PLC) { drawDoorPlaced(px, py, tx, ty, now); continue; }
       if (def.hazard) {
         // lava: nəfəs alan animasiya
         const pulse = 0.5 + 0.5 * Math.sin(lavaT + (tx + ty) * 0.9);
@@ -912,15 +1068,18 @@ function draw(now) {
     ctx.fillRect(tx * TILE, ty * TILE, TILE, TILE);
   }
 
+  // 5.5) Part 4: icazəsiz əməliyyat — qırmızı X "punch effect"
+  drawDenyMarks(now);
+
   // 6) drop-lar: mini blok/toxum/gems + say
   for (const [, d] of S.drops) {
     const def = itemDef(d.item);
     const bob = Math.sin(now / 300 + d.x * 0.05) * 2;
     const sz = 16;
     if (def.type === "currency") {
-      // gems: romb
+      // gems: romb — sayına görə 5 vizual dərəcə (TDD §2)
       const cy2 = d.y - sz / 2 + bob + sz / 2;
-      ctx.fillStyle = def.fill || "#7ef0c0";
+      ctx.fillStyle = gemTierColor(d.count);
       ctx.beginPath();
       ctx.moveTo(d.x, cy2 - sz / 2); ctx.lineTo(d.x + sz / 2, cy2);
       ctx.lineTo(d.x, cy2 + sz / 2); ctx.lineTo(d.x - sz / 2, cy2);
@@ -962,6 +1121,9 @@ function draw(now) {
   // 8) mən
   const myState = 0 | ((S.me.face ? 1 : 0) | (S.me.ground ? 2 : 0) | (Math.abs(S.me.vx) > 1 ? 4 : 0));
   drawCube(S.renderMe.x, S.renderMe.y, "#0b62d6", myState, S.username || "mən");
+
+  // 8.5) Part 4: nitq balonları (bütün oyunçular)
+  drawBubbles(now);
 
   ctx.restore();
 
@@ -1154,6 +1316,7 @@ async function updateHUD() {
   $("hDrops").textContent = String(S.drops.size);
   $("hPlants").textContent = String(S.plants.size);
   $("hGems").textContent = String(S.inv.get(10) || 0);
+  if ($("hWorld")) $("hWorld").textContent = S.worldName || "–";
   const t = S.trafficWin.length ? S.trafficWin : [0, 0];
   $("hTraffic").textContent = `↑${t[0]}/s ↓${t[1]}/s`;
 
@@ -1175,6 +1338,11 @@ setInterval(async () => {
 
 /* ------------------------------ events ------------------------------------ */
 addEventListener("keydown", (e) => {
+  // chat girişi fokusdadirsa oyun klavişləri işləmir
+  if (chatInputFocused()) {
+    if (e.key === "Escape") $("chatInput").blur();
+    return;
+  }
   const k = e.key.toLowerCase();
   if (k === " " || k.startsWith("arrow")) e.preventDefault();
   // hotbar 1-9
@@ -1183,7 +1351,14 @@ addEventListener("keydown", (e) => {
   if (k === "q" && !e.repeat) dropSelectedItem();
   // I / E = inventar pəncərəsi
   if ((k === "i" || k === "e") && !e.repeat) toggleInvPanel();
-  if (k === "escape") $("invPanel").classList.add("hidden");
+  // ENTER = chat aç
+  if (e.key === "Enter" && !e.repeat) { e.preventDefault(); openChatInput(); return; }
+  // L = yaxın kilidin paneli (sahib olduğun)
+  if (k === "l" && !e.repeat) openNearestOwnLockPanel();
+  if (e.key === "Escape") {
+    $("invPanel").classList.add("hidden");
+    hideModal();
+  }
   S.keys[k] = true;
 });
 addEventListener("keyup", (e) => { S.keys[e.key.toLowerCase()] = false; });
@@ -1223,6 +1398,20 @@ function toggleInvPanel() {
 }
 
 $("invPanel").addEventListener("click", (e) => {
+  const btn = e.target.closest(".inv-btn");
+  if (btn) {
+    if (btn.dataset.pack) {
+      const id = Number(btn.dataset.pack);
+      const def = S_ITEMS.items.get(id);
+      sendCompress(id, 0, Math.floor((S.inv.get(id) || 0) / (def.packs_count || 100)));
+    } else if (btn.dataset.unpack) {
+      const [to, from] = btn.dataset.unpack.split("|").map(Number);
+      sendCompress(to, 1, Math.min(S.inv.get(to) || 0, 200));
+    } else if (btn.id === "btnStore") {
+      showStoreModal();
+    }
+    return;
+  }
   const slot = e.target.closest(".inv-slot");
   if (!slot || !slot.dataset.item) return;
   const item = Number(slot.dataset.item);
@@ -1254,7 +1443,7 @@ document.addEventListener("visibilitychange", () => {
 (async function boot() {
   await loadItemDB();   // item DB xarici konfiqdən (TDD §1)
   $("storageInfo").textContent =
-    `HWID: ${S.hwid}  ·  protokol v3 (binary)  ·  transport: WebSocket  ·  item DB: ${S_ITEMS.items.size}`;
+    `HWID: ${S.hwid}  ·  protokol v4 (binary)  ·  transport: WebSocket  ·  item DB: ${S_ITEMS.items.size}`;
 
   renderHotbar();
 
@@ -1277,3 +1466,590 @@ document.addEventListener("visibilitychange", () => {
     }
   }, 5000);
 })();
+
+/* ===========================================================================
+   PART 4 (protokol v4): kilidlər · ticarət · mağaza/compress · chat · qapılar
+   =========================================================================== */
+
+/* ------------------------------- göndərənlər ------------------------------- */
+function sendChat(text) {
+  send(new W(C2S.CHAT).u32(S.sessionID).str(text).pkt());
+}
+function sendTradeReq(target) {
+  send(new W(C2S.TRADE_REQ).u32(S.sessionID).u32(target).pkt());
+}
+function sendTradeOffer(action, item, count) {
+  send(new W(C2S.TRADE_OFFER).u32(S.sessionID).u8(action).u16(item).u16(count).pkt());
+}
+function sendTradeAccept(phase) {
+  send(new W(C2S.TRADE_ACCEPT).u32(S.sessionID).u8(phase).pkt());
+}
+function sendTradeCancel() {
+  send(new W(C2S.TRADE_CANCEL).u32(S.sessionID).pkt());
+}
+function sendLockManage(tx, ty, action, username) {
+  send(new W(C2S.LOCK_MANAGE).u32(S.sessionID).u16(tx).u16(ty).u8(action).str(username).pkt());
+}
+function sendDoorSet(tx, ty, target, doorID, pass) {
+  send(new W(C2S.DOOR_SET).u32(S.sessionID).u16(tx).u16(ty).str(target).str(doorID).str(pass).pkt());
+}
+function sendDoorEnter(tx, ty, pass) {
+  lastDoorSent = performance.now();
+  S.lastDoorAt = lastDoorSent;
+  send(new W(C2S.DOOR_ENTER).u32(S.sessionID).u16(tx).u16(ty).str(pass || "").pkt());
+}
+function sendSwitchWorld(name) {
+  send(new W(C2S.SWITCH_WORLD).u32(S.sessionID).str(name).pkt());
+}
+function sendStoreBuy(item, count) {
+  send(new W(C2S.STORE_BUY).u32(S.sessionID).u16(item).u16(count).pkt());
+}
+function sendCompress(item, action, count) {
+  send(new W(C2S.COMPRESS).u32(S.sessionID).u16(item).u8(action).u16(count).pkt());
+}
+
+/* --------------------------------- chat ------------------------------------ */
+function chatInputFocused() {
+  const el = $("chatInput");
+  return !!el && document.activeElement === el;
+}
+function openChatInput() {
+  const el = $("chatInput");
+  if (!el) return;
+  el.classList.remove("hidden");
+  el.focus();
+}
+function closeChatInput() {
+  const el = $("chatInput");
+  if (!el) return;
+  el.value = "";
+  el.classList.add("hidden");
+  el.blur();
+}
+$("chatInput").addEventListener("keydown", (e) => {
+  e.stopPropagation();
+  if (e.key === "Enter") {
+    const txt = e.target.value.trim().slice(0, 255);
+    if (txt) sendChat(txt);
+    closeChatInput();
+  } else if (e.key === "Escape") {
+    closeChatInput();
+  }
+});
+
+function chatColor(kind) {
+  if (kind === CHAT_KIND.BROADCAST) return "#b06fd8";
+  if (kind === CHAT_KIND.SYSTEM) return "#ffd24a";
+  return "#e8f0f8";
+}
+
+function onChatMsg(m) {
+  // chat jurnalı
+  S.chatLog.push({ ...m, t: performance.now() });
+  if (S.chatLog.length > 40) S.chatLog.shift();
+  renderChatLog();
+  // nitq balonu (yalnız oyunçu mesajları)
+  if (m.kind === CHAT_KIND.LOCAL && m.text && !m.text.startsWith("/")) {
+    S.bubbles.set(m.ent, { text: m.text, t: performance.now() });
+    if (S.bubbles.size > 30) S.bubbles.delete(S.bubbles.keys().next().value);
+  }
+}
+
+function renderChatLog() {
+  const el = $("chatLog");
+  if (!el) return;
+  let html = "";
+  for (const m of S.chatLog.slice(-10)) {
+    const name = m.kind === CHAT_KIND.SYSTEM ? "" : `<b>${esc(m.name)}:</b> `;
+    html += `<div class="chat-line k${m.kind}">${name}${esc(m.text)}</div>`;
+  }
+  el.innerHTML = html;
+  el.scrollTop = el.scrollHeight;
+}
+
+function esc(t) {
+  return String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+/* ------------------------------ nitq balonları ----------------------------- */
+function drawBubbles(now) {
+  ctx.textAlign = "center";
+  for (const [ent, b] of S.bubbles) {
+    const age = now - b.t;
+    if (age > 4200) { S.bubbles.delete(ent); continue; }
+    let x, y;
+    if (ent === S.sessionID) { x = S.renderMe.x; y = S.renderMe.y; }
+    else {
+      const rem = S.remotes.get(ent);
+      if (!rem) { S.bubbles.delete(ent); continue; }
+      const pos = interpEntity(rem.buf, now - 100);
+      if (!pos) continue;
+      x = pos.x; y = pos.y;
+    }
+    const alpha = age > 3400 ? 1 - (age - 3400) / 800 : 1;
+    const txt = b.text.length > 40 ? b.text.slice(0, 40) + "…" : b.text;
+    ctx.font = "600 11px system-ui, sans-serif";
+    const w = Math.min(300, ctx.measureText(txt).width + 18);
+    const bx = x - w / 2, by = y - PH / 2 - 30;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = "rgba(255,255,255,0.94)";
+    ctx.strokeStyle = "rgba(0,0,0,0.55)";
+    ctx.lineWidth = 1;
+    roundRect(bx, by, w, 20, 6);
+    ctx.fill(); ctx.stroke();
+    // quyruq
+    ctx.beginPath();
+    ctx.moveTo(x - 4, by + 19); ctx.lineTo(x, by + 25); ctx.lineTo(x + 4, by + 19);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#1a1a22";
+    ctx.fillText(txt, x, by + 14);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+/* ------------------------------- ticarət UI -------------------------------- */
+function showTradeInvite(ent, name) {
+  if (S.trade) return; // onsuz da ticarətdə
+  S.tradeInviteFrom = { ent, name };
+  showModal("TİCARƏT TƏKLİFİ", `
+    <div class="modal-body">
+      <p><b>${esc(name)}</b> sənlə ticarət etmək istəyir.</p>
+    </div>`, [
+    { label: "Qəbul et", cls: "primary", fn: () => { sendTradeReq(ent); S.tradeInviteFrom = null; } },
+    { label: "Ləğv et", fn: () => { S.tradeInviteFrom = null; } },
+  ]);
+}
+
+function onTradeState(st) {
+  S.trade = st;
+  hideModal();
+  renderTradePanel();
+}
+
+function onTradeEnd(result) {
+  const partner = S.trade ? S.trade.partner : "";
+  S.trade = null;
+  closeTradeUI();
+  if (result === TRADE_RESULT.DONE) toast(`Ticarət tamamlandı (${partner}) ✅`, "ok");
+  else if (result === TRADE_RESULT.PARTNER_LEFT) toast(`Tərəfdaş (${partner}) çıxdı — əşyalar geri qaytarıldı`, "warn");
+  else if (result === TRADE_RESULT.CANCELLED) toast("Ticarət ləğv edildi", "warn");
+  else toast("Ticarət xətası — əşyalar geri qaytarıldı", "warn");
+}
+
+function closeTradeUI() {
+  const el = $("tradePanel");
+  if (el) el.classList.add("hidden");
+}
+
+function tradeItemCell(it, mine) {
+  if (!it) return `<div class="tr-slot empty"></div>`;
+  const def = itemDef(it.item);
+  return `<div class="tr-slot${mine ? " mine" : ""}" ${mine ? `data-tr="${it.item}"` : ""} title="${esc(def.name)} ×${it.count}">
+    <span class="swatch block" style="background:${def.fill || "#888"};border-color:${def.edge || "#555"}"></span>
+    <span class="cnt">${it.count > 1 ? it.count : ""}</span>
+  </div>`;
+}
+
+function renderTradePanel() {
+  const el = $("tradePanel");
+  if (!el || !S.trade) return;
+  const t = S.trade;
+  const locked = t.phase === TRADE_PHASE.LOCK;
+  const maxItems = 10;
+  let mine = "";
+  for (let i = 0; i < maxItems; i++) mine += tradeItemCell(t.youItems[i], true);
+  let theirs = "";
+  for (let i = 0; i < maxItems; i++) theirs += tradeItemCell(t.theyItems[i], false);
+  // inventarım (təklifə əlavə etmək üçün)
+  let invHtml = "";
+  for (let i = 0; i < S.maxSlots; i++) {
+    const slot = S.invSlots[i];
+    if (!slot) { invHtml += `<div class="tr-inv-slot empty"></div>`; continue; }
+    const def = itemDef(slot.item);
+    invHtml += `<div class="tr-inv-slot" data-offer="${slot.item}" title="${esc(def.name)} ×${slot.count} (klik: +1, shift: +10)">
+      <span class="swatch block" style="background:${def.fill || "#888"};border-color:${def.edge || "#555"}"></span>
+      <span class="cnt">${slot.count > 1 ? slot.count : ""}</span>
+    </div>`;
+  }
+  const acceptLabel = locked
+    ? (t.youAcc ? "✔ TƏSDİQ ETDİN (gözlə…)" : "DO YOU AGREE? — SON TƏSDİQ")
+    : (t.youAcc ? "✔ QƏBUL ETDİN (gözlə…)" : "Təklifi qəbul et");
+  el.innerHTML = `
+    <div class="tr-title">TİCARƏT <span class="tr-partner">${esc(t.partner)}</span>
+      <span class="tr-phase ${locked ? "locked" : ""}">${locked ? "🔒 LOCK — itemlər donduruldu" : "OFFER — item əlavə edə bilərsən"}</span></div>
+    <div class="tr-cols">
+      <div class="tr-col"><div class="tr-col-h">SƏN TƏKLİF EDİRSƏN ${t.youAcc ? "✔" : ""}</div><div class="tr-grid">${mine}</div></div>
+      <div class="tr-col"><div class="tr-col-h">${esc(t.partner)} TƏKLİF EDİR ${t.theyAcc ? "✔" : ""}</div><div class="tr-grid">${theirs}</div></div>
+    </div>
+    ${locked ? "" : `<div class="tr-inv"><div class="tr-col-h">İNVENTARIN (klik: təklifə əlavə et · sağ klik təklifdən: çıxar)</div><div class="tr-inv-grid">${invHtml}</div></div>`}
+    <div class="tr-btns">
+      ${locked ? "" : `<button class="btn tr-clear" id="trClear">Təklifi təmizlə</button>`}
+      <button class="btn primary" id="trAccept" ${t.youAcc ? "disabled" : ""}>${acceptLabel}</button>
+      <button class="btn danger" id="trCancel">Ləğv et</button>
+    </div>`;
+  el.classList.remove("hidden");
+}
+
+$("tradePanel").addEventListener("click", (e) => {
+  if (!S.trade) return;
+  const offer = e.target.closest("[data-offer]");
+  if (offer) {
+    const item = Number(offer.dataset.offer);
+    sendTradeOffer(TRADE_OFFER.ADD, item, e.shiftKey ? 10 : 1);
+    return;
+  }
+  const rem = e.target.closest("[data-tr]");
+  if (rem) {
+    sendTradeOffer(TRADE_OFFER.REMOVE, Number(rem.dataset.tr), e.shiftKey ? 10 : 1);
+    return;
+  }
+  if (e.target.id === "trAccept") sendTradeAccept(S.trade.phase);
+  else if (e.target.id === "trCancel") sendTradeCancel();
+  else if (e.target.id === "trClear") sendTradeOffer(TRADE_OFFER.CLEAR, 0, 0);
+});
+
+/* ------------------------------ kilid paneli ------------------------------- */
+function onLockInfo(li) {
+  const key = li.tx + "," + li.ty;
+  if (li.item === 0) {
+    S.locks.delete(key);
+  } else {
+    S.locks.set(key, { tx: li.tx, ty: li.ty, item: li.item, owner: li.owner, access: li.access.map((a) => a.toLowerCase()) });
+  }
+  if (S.lockPanel && S.lockPanel.key === key) renderLockPanel();
+  renderInvPanel();
+}
+
+function lockRadiusOf(item) {
+  const def = S_ITEMS.items.get(item);
+  return def && def.lock_radius !== undefined ? def.lock_radius : null;
+}
+
+function openNearestOwnLockPanel() {
+  const ptx = Math.floor(S.me.x / TILE), pty = Math.floor(S.me.y / TILE);
+  let best = null, bestD = 1e9;
+  for (const [, l] of S.locks) {
+    if (l.owner.toLowerCase() !== (S.username || "").toLowerCase()) continue;
+    const d = Math.abs(l.tx - ptx) + Math.abs(l.ty - pty);
+    if (d < bestD) { bestD = d; best = l; }
+  }
+  if (!best || bestD > 6) { toast("Yaxınlıqda sahibi olduğun kilid yoxdur", "warn"); return; }
+  S.lockPanel = { key: best.tx + "," + best.ty };
+  renderLockPanel();
+}
+
+function closeLockPanel() {
+  S.lockPanel = null;
+  const el = $("lockPanel");
+  if (el) el.classList.add("hidden");
+}
+
+function renderLockPanel() {
+  const el = $("lockPanel");
+  if (!el || !S.lockPanel) return;
+  const l = S.locks.get(S.lockPanel.key);
+  if (!l) { closeLockPanel(); return; }
+  const radius = lockRadiusOf(l.item);
+  const def = itemDef(l.item);
+  const area = radius === 0 ? "BÜTÜN DÜNYA (World Lock)" : `${radius * 2 + 1}×${radius * 2 + 1}`;
+  let acc = "";
+  for (const name of l.access) {
+    acc += `<div class="lk-access"><span>${esc(name)}</span><button class="btn tiny danger" data-lk-remove="${esc(name)}">sil</button></div>`;
+  }
+  el.innerHTML = `
+    <div class="lk-title"><span class="swatch lock" style="background:${def.fill || "#d4b106"};border-color:${def.edge || "#8f7603"}"></span> ${esc(def.name)} · ${area}
+      <button class="btn tiny" id="lkClose">✕</button></div>
+    <div class="lk-owner">Sahib: <b>${esc(l.owner)}</b> (${(l.tx)}, ${l.ty})</div>
+    <div class="lk-sec">İCAZƏLİR (${l.access.length}):</div>
+    <div class="lk-list">${acc || `<div class="lk-empty">heç kəsə icazə verilməyib</div>`}</div>
+    <div class="lk-add">
+      <input id="lkName" maxlength="16" placeholder="istifadəçi adı" spellcheck="false">
+      <button class="btn primary tiny" id="lkAdd">İcazə ver</button>
+    </div>
+    <div class="lk-note">punch = kilidi götür (sahib) · qırmızı rədd işarəsi = icazəsiz</div>`;
+  el.classList.remove("hidden");
+}
+
+$("lockPanel").addEventListener("click", (e) => {
+  if (!S.lockPanel) return;
+  const l = S.locks.get(S.lockPanel.key);
+  const [tx, ty] = S.lockPanel.key.split(",").map(Number);
+  if (!l) return;
+  const rem = e.target.closest("[data-lk-remove]");
+  if (rem) {
+    sendLockManage(tx, ty, LOCK.REMOVE, rem.dataset.lkRemove);
+    return;
+  }
+  if (e.target.id === "lkAdd") {
+    const name = $("lkName").value.trim();
+    if (name) sendLockManage(tx, ty, LOCK.ADD, name);
+    return;
+  }
+  if (e.target.id === "lkClose") closeLockPanel();
+});
+
+/* -------------------------------- qapı UI ---------------------------------- */
+function onDoorInfo(d) {
+  S.doorAttrs.set(d.tx + "," + d.ty, { target: d.target, doorID: d.doorID, hasPass: !!d.hasPass, ownerName: "" });
+  if (d.owned) {
+    showDoorEditModal(d.tx, d.ty, d.target, d.doorID, d.hasPass);
+  } else if (d.hasPass) {
+    showDoorPassModal(d.tx, d.ty, d.target);
+  } else if (!d.target) {
+    // əsas qapı / atributsuz → dünya seçim paneli
+    showWorldSelectModal();
+  }
+  // target dolu + owned=0 → server onsuz da keçir (loginOK gələcək)
+}
+
+function showDoorEditModal(tx, ty, target, doorID, hasPass) {
+  showModal("QAPI TƏYİNİ", `
+    <div class="modal-body">
+      <label>Hədəf dünya <input id="dmTarget" maxlength="20" value="${esc(target || "")}" placeholder="məs: dunya2" spellcheck="false"></label>
+      <label>Qapı ID (eyni dünyada cütləşmə) <input id="dmID" maxlength="24" value="${esc(doorID || "")}" placeholder="məs: base" spellcheck="false"></label>
+      <label>Şifrə (boş = şifrəsiz) <input id="dmPass" type="password" maxlength="16" value="" placeholder="${hasPass ? "dəyişmək üçün yaz" : "isteğe bağlı"}"></label>
+      <p class="modal-hint">Hədəf dünya boş saxlanılırsa qapı yalnız ID markeri kimi işləyəcək.</p>
+    </div>`, [
+    { label: "Yadda sax", cls: "primary", fn: () => {
+        const t = $("dmTarget").value.trim();
+        const id = $("dmID").value.trim();
+        const pass = $("dmPass").value;
+        sendDoorSet(tx, ty, t, id, pass);
+      } },
+    { label: "Bağla", fn: () => {} },
+  ]);
+}
+
+function showDoorPassModal(tx, ty, target) {
+  showModal("ŞİFRƏLİ QAPI", `
+    <div class="modal-body">
+      <p>Bu qapı <b>${esc(target)}</b> dünyasına aparır, amma şifrəlidir.</p>
+      <label>Şifrə <input id="dmPass2" type="password" maxlength="16" autofocus></label>
+    </div>`, [
+    { label: "Keç", cls: "primary", fn: () => {
+        sendDoorEnter(tx, ty, $("dmPass2").value);
+      } },
+    { label: "Ləğv", fn: () => {} },
+  ]);
+  setTimeout(() => { const i = $("dmPass2"); if (i) i.focus(); }, 50);
+}
+
+function showWorldSelectModal() {
+  showModal("DÜNYA SEÇ", `
+    <div class="modal-body">
+      <p>Hansı dünyaya keçmək istəyirsən?</p>
+      <label>Dünya adı <input id="dmWorld" maxlength="20" value="" placeholder="məs: dunya2" spellcheck="false" autofocus></label>
+      <p class="modal-hint">Mövcud deyilsə avtomatik yaradılır. Hazırkı: <b>${esc(S.worldName || "–")}</b></p>
+    </div>`, [
+    { label: "Keç", cls: "primary", fn: () => {
+        const w = $("dmWorld").value.trim();
+        if (w) sendSwitchWorld(w);
+      } },
+    { label: "Bağla", fn: () => {} },
+  ]);
+  setTimeout(() => { const i = $("dmWorld"); if (i) i.focus(); }, 50);
+}
+
+let lastDoorSent = 0;
+function nowMsDoorOk() {
+  if (performance.now() - lastDoorSent < 600) return false;
+  lastDoorSent = performance.now();
+  return true;
+}
+
+function checkDoorOverlap() {
+  if (!S.world || !S.running) return;
+  const tx = Math.floor(S.me.x / TILE), ty = Math.floor(S.me.y / TILE);
+  const key = tx + "," + ty;
+  if (key === S.lastDoorTile) return;
+  S.lastDoorTile = key;
+  const fg = S.world.tile(LAYER.FG, tx, ty);
+  const ov = S.world.tile(LAYER.OVERLAY, tx, ty);
+  if (fg !== BLOCK_DOOR_PLC && ov !== BLOCK_DOOR) return;
+  const now = performance.now();
+  if (now - S.lastDoorAt < 900) return;
+  const attr = S.doorAttrs.get(key);
+  // atributsuz qapı: sahibisinəsə panel (kliklə aç), deyilsən heç nə — auto yalnız hədəfli qapıda
+  if (fg === BLOCK_DOOR_PLC && (!attr || !attr.target)) return;
+  S.lastDoorAt = now;
+  sendDoorEnter(tx, ty, "");
+}
+
+/* ------------------------------- mağaza UI --------------------------------- */
+function showStoreModal() {
+  let rows = "";
+  for (const [idS, price] of Object.entries(S_ITEMS.store || {})) {
+    const id = Number(idS);
+    const def = S_ITEMS.items.get(id);
+    if (!def) continue;
+    rows += `<div class="st-row">
+      <span class="swatch block" style="background:${def.fill || "#888"};border-color:${def.edge || "#555"}"></span>
+      <span class="st-name">${esc(def.name)}</span>
+      <span class="st-price">💎 ${price}</span>
+      <button class="btn tiny primary" data-buy="${id}|1">×1</button>
+      <button class="btn tiny" data-buy="${id}|10">×10</button>
+    </div>`;
+  }
+  showModal("MAĞAZA", `
+    <div class="modal-body">
+      ${rows || `<p>Mağaza boşdur (items.json store bölməsi).</p>`}
+      <p class="modal-hint">Cüzdanın: 💎 ${S.inv.get(10) || 0} gems · WL: ${S.inv.get(20) || 0}</p>
+    </div>`, [{ label: "Bağla", fn: () => {} }]);
+}
+
+/* ----------------------------- ümumi modal --------------------------------- */
+function showModal(title, bodyHTML, buttons) {
+  const el = $("modal");
+  if (!el) return;
+  let btns = "";
+  for (const b of (buttons || [])) {
+    btns += `<button class="btn ${b.cls || ""}" data-modal-btn="${b.label}">${b.label}</button>`;
+  }
+  el.innerHTML = `<div class="modal-card">
+    <div class="modal-title">${title}</div>
+    ${bodyHTML}
+    <div class="modal-btns">${btns}</div>
+  </div>`;
+  el.classList.remove("hidden");
+  el.onclick = (e) => {
+    const b = e.target.closest("[data-modal-btn]");
+    if (!b) return;
+    const btn = (buttons || []).find((x) => x.label === b.dataset.modalBtn);
+    hideModal();
+    if (btn && btn.fn) btn.fn();
+  };
+}
+function hideModal() {
+  const el = $("modal");
+  if (el) { el.classList.add("hidden"); el.innerHTML = ""; }
+}
+
+/* --------------------------- render: kilidlər ------------------------------ */
+function drawLockAreas() {
+  if (!S.world) return;
+  // World Lock varsa yalnız o çəkilir (kiçik kilidlər pasiv)
+  const hasWL = [...S.locks.values()].some((l) => lockRadiusOf(l.item) === 0);
+  const me = (S.username || "").toLowerCase();
+  for (const [, l] of S.locks) {
+    const radius = lockRadiusOf(l.item);
+    if (radius === null) continue;
+    if (hasWL && radius > 0) continue;
+    const mine = l.owner.toLowerCase() === me;
+    const access = l.access.includes(me);
+    let x0, y0, x1, y1;
+    if (radius === 0) {
+      x0 = 0; y0 = 0; x1 = S.world.w * TILE; y1 = S.world.h * TILE;
+    } else {
+      x0 = (l.tx - radius) * TILE; y0 = (l.ty - radius) * TILE;
+      x1 = (l.tx + radius + 1) * TILE; y1 = (l.ty + radius + 1) * TILE;
+    }
+    // örtük
+    const col = mine ? "215,180,20" : access ? "60,200,110" : "120,140,255";
+    ctx.fillStyle = `rgba(${col},0.10)`;
+    ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    // kənar (kəsik xətt)
+    ctx.save();
+    ctx.strokeStyle = `rgba(${col},0.75)`;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([8, 6]);
+    ctx.strokeRect(x0 + 1, y0 + 1, x1 - x0 - 2, y1 - y0 - 2);
+    ctx.restore();
+    // sahib etiketi
+    ctx.font = "700 11px ui-monospace, monospace";
+    ctx.textAlign = "left";
+    ctx.fillStyle = `rgba(${col},0.95)`;
+    const label = (radius === 0 ? "🌍 " : "") + l.owner + (access && !mine ? " (icazən var)" : "");
+    ctx.fillText(label, x0 + 4, y0 + 14);
+    if (radius > 0) {
+      ctx.fillStyle = "rgba(0,0,0,0.55)";
+      ctx.fillText(label, x0 + 5, y0 + 15);
+    }
+  }
+}
+
+/* --------------------- render: qırmızı rədd (deny X) ----------------------- */
+const denyFx = [];
+function onTileDeny(tx, ty) {
+  denyFx.push({ tx, ty, t: performance.now() });
+  if (denyFx.length > 20) denyFx.shift();
+}
+
+function drawDenyMarks(now) {
+  for (let i = denyFx.length - 1; i >= 0; i--) {
+    const d = denyFx[i];
+    const age = now - d.t;
+    if (age > 600) { denyFx.splice(i, 1); continue; }
+    const a = 1 - age / 600;
+    const px = d.tx * TILE, py = d.ty * TILE;
+    ctx.strokeStyle = `rgba(230,30,30,${(a).toFixed(3)})`;
+    ctx.lineWidth = 4;
+    ctx.lineCap = "round";
+    const m = 7, sp = 32 - m;
+    ctx.beginPath();
+    ctx.moveTo(px + m, py + m); ctx.lineTo(px + sp, py + sp);
+    ctx.moveTo(px + sp, py + m); ctx.lineTo(px + m, py + sp);
+    ctx.stroke();
+  }
+}
+
+/* --------------------- render: qoyulmuş qapı bloku ------------------------- */
+function drawDoorPlaced(px, py, tx, ty, now) {
+  const attr = S.doorAttrs.get(tx + "," + ty);
+  // çərçivə
+  ctx.fillStyle = "#7a5024";
+  ctx.fillRect(px + 2, py + 1, TILE - 4, TILE - 2);
+  ctx.fillStyle = "#a06a30";
+  ctx.fillRect(px + 4, py + 3, TILE - 8, TILE - 6);
+  // panellər
+  ctx.strokeStyle = "rgba(0,0,0,0.45)";
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 3; i++) {
+    ctx.beginPath();
+    ctx.moveTo(px + 4, py + 3 + i * 8); ctx.lineTo(px + TILE - 4, py + 3 + i * 8);
+    ctx.stroke();
+  }
+  // dəstək (pul)
+  ctx.fillStyle = "#e8c34a";
+  ctx.beginPath();
+  ctx.arc(px + TILE - 9, py + 16, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+  // şifrə işarəsi
+  if (attr && attr.hasPass) {
+    ctx.font = "700 10px system-ui";
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#fff";
+    ctx.strokeStyle = "rgba(0,0,0,0.8)";
+    ctx.lineWidth = 2.5;
+    ctx.strokeText("🔒", px + 16, py + 12);
+    ctx.fillText("🔒", px + 16, py + 12);
+  }
+  // hədəf etiketi
+  if (attr && attr.target) {
+    ctx.font = "700 9px ui-monospace, monospace";
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#fff";
+    ctx.strokeStyle = "rgba(0,0,0,0.85)";
+    ctx.lineWidth = 2.5;
+    ctx.strokeText(attr.target, px + 16, py + 42);
+    ctx.fillText(attr.target, px + 16, py + 42);
+  }
+}
+
+/* ------------------------- gems vizual dərəcələr --------------------------- */
+function gemTierColor(count) {
+  if (count >= 100) return "#b06fd8"; // bənövşəyi
+  if (count >= 50) return "#4cc793";  // yaşıl
+  if (count >= 10) return "#e8483c";  // qırmızı
+  if (count >= 5) return "#4a90d9";   // göy
+  return "#f0d44a";                   // sarı
+}

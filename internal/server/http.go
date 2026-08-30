@@ -115,6 +115,7 @@ func (s *Server) handleStatusJSON(w http.ResponseWriter, _ *http.Request) {
 	savesTotal, saveMs, saveRaw, saveBlob := s.games.SaveStats()
 	dropsSpawned, dropsPicked, placesOK, placesRej, punchesRej := s.games.DropStats()
 	planted, spliced, harvested := s.games.PlantStats()
+	lp, lb, td, tf, ch, bc, ws := s.games.Part4Stats()
 
 	resp := StatusJSON{
 		Uptime:         time.Since(s.startAt).Round(time.Second).String(),
@@ -134,17 +135,21 @@ func (s *Server) handleStatusJSON(w http.ResponseWriter, _ *http.Request) {
 			"protocol":   s.stats.kicksProtocol.Load(),
 			"other":      s.stats.kicksOther.Load(),
 		},
-		Malformed:   s.stats.malformed.Load(),
-		Spoofed:     s.stats.spoofed.Load(),
-		DroppedUDP:  s.stats.dropped.Load(),
-		Worlds:      worlds,
-		Saves:       saveInfo{Total: savesTotal, LastMs: saveMs, RawBytes: saveRaw, BlobBytes: saveBlob},
+		Malformed:  s.stats.malformed.Load(),
+		Spoofed:    s.stats.spoofed.Load(),
+		DroppedUDP: s.stats.dropped.Load(),
+		Worlds:     worlds,
+		Saves:      saveInfo{Total: savesTotal, LastMs: saveMs, RawBytes: saveRaw, BlobBytes: saveBlob},
 		Drops: dropInfo{
 			Spawned: dropsSpawned, Picked: dropsPicked,
 			PlacesOK: placesOK, PlacesRejected: placesRej, PunchesRejected: punchesRej,
 		},
 		Plants: plantInfo{
 			Planted: planted, Spliced: spliced, Harvested: harvested,
+		},
+		Part4: part4Info{
+			LocksPlaced: lp, LocksBroken: lb, TradesDone: td, TradesFailed: tf,
+			Chats: ch, Broadcasts: bc, WorldSwitches: ws,
 		},
 		SessionList: views,
 		RecentLogs:  s.ring.Lines(80),

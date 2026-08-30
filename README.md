@@ -1,8 +1,11 @@
-# GT CORE — Server-Authoritative MMO Onurğası (PART 1 + PART 2)
+# GT CORE — Server-Authoritative MMO (PART 1-4)
 
-Bu layihə **Texniki İş Tapşırığı**nin Part 1 (mərkəzi arxitektura, şəbəkə,
-verilənlər bazası, təhlükəsizlik) və Part 2 (blok dünyası: qatlaşmış
-grid, qırma/drop/inventar, hazard) həllidir.
+Bu layihə **Texniki İş Tapşırığı**nin aşağıdakı hissələrinin həllidir:
+
+* **Part 1** — mərkəzi arxitektura, şəbəkə (UDP+WS), baza, təhlükəsizlik
+* **Part 2** — blok dünyası: qatlaşmış grid, qırma/drop/inventar, hazard
+* **Part 3** — əkmə/calaq/harvest, slotlu atomik inventar, xarici item DB
+* **Part 4** — kilidlər, atomik ticarət, mağaza/compress, chat, qapılar
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -12,6 +15,9 @@ grid, qırma/drop/inventar, hazard) həllidir.
 │  Təhlükəsizlik: Argon2id + JWT + HWID ban + Rate Limiting       │
 │  Simulyasiya: 30Hz server-authoritative, client prediction      │
 │  Part 2:     100×60 × 3-layer dünya, hits sistemi, drop/inventar│
+│  Part 3:     toxum/calaq/harvest, 16-slot inventar, items.json   │
+│  Part 4:     kilidlər (O(1) icaze), atomik trade, store, /bc,    │
+│              qapılar + dünya keçidi — protokol v4                │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -115,7 +121,7 @@ go test ./...
 * `internal/protocol` — bütün paketlərin encode/decode roundtrip + pozulmuş paketlərin rəddi
 * `internal/game` — **sürət limiti testi** (10 saniyə davamlı hərəkət → maks. 30 blok), cazibə, divar toqquşması, 3-layer blob roundtrip + v1 miqrasiya, blok reyestri
 * `internal/auth` — Argon2 hash/verify, JWT (oğurlanmış token rəddi, vaxt bitməsi), rate limiter
-* `internal/server` — **E2E**: WS + UDP login, server-authoritative hərəkət, iki klientin bir-birini görməsi, punch rollback, **place rəddləri, drop→maqnit→pickup, zədə reseti, lava hazard**, rate-limit kick, HWID ban, token reconnect, world save persistence
+* `internal/server` — **E2E**: WS + UDP login, server-authoritative hərəkət, iki klientin bir-birini görməsi, punch rollback, **place rəddləri, drop→maqnit→pickup, zədə reseti, lava hazard**, rate-limit kick, HWID ban, token reconnect, world save persistence, **Part 3 calaq/harvest milestone**, **Part 4 milestone: WL icazə zənciri, 10 WL↔500 torpaq atomik ticarət, disconnect rollback, store+compress, chat+world switch (5 canlı WS testi)**
 
 ---
 
@@ -143,3 +149,5 @@ scripts/             toolchain/vendor qurma skriptləri
 * `docs/PROTOCOL.md` — bayt-bayt protokol spesifikasiyası
 * `docs/MILESTONE.md` — Part 1 qəbul testi və sübutlar
 * `docs/MILESTONE-PART2.md` — Part 2 qəbul testi və sübutlar
+* `docs/MILESTONE-PART3.md` — Part 3 qəbul testi və sübutlar
+* `docs/MILESTONE-PART4.md` — Part 4 qəbul testi və sübutlar

@@ -1,4 +1,4 @@
-# ARXİTEKTURA — Texniki Dizayn Sənədi (Part 1 + Part 2)
+# ARXİTEKTURA — Texniki Dizayn Sənədi (Part 1-4)
 
 Bu sənəd TDD-nin 5 modulunun kodda HARADA və NECƏ həll olunduğunu izah edir
 və gələcək hissələr (Part 2+) üçün miqyaslanma yolunu göstərir.
@@ -224,10 +224,37 @@ klient (Part 2) real platform identifikatorlarını (machine GUID / Android
 ID / IDFV kombinasiyası) göndərəcək — server tərəfi hazırdır və HWID-ni
 opak sətir kimi davam edir.
 
-## 7. Nəzərdən keçiriləcək risklər / Part 2 planı
+## 6b. Part 4: kilid zənciri, ticarət və World Router
+
+**Kilidlər (TDD Part 4 §1).** Dünya obyektində `lockGrid
+map[int][]*Lock` — hər tile üçün örtüşən kilidlər. `EffectiveLockAt`
+dünyada WL olduqda kiçik kilidləri nəzərə almır (passivləşmə tələbi).
+Punch/place yolu: `LockAtTile → owner/access?` — hamısı O(1) hash
+baxışı; rədd `TILE_DENY` + `NOTIFY(8)` ilə.
+
+**Ticarət (TDD §4).** `tradeState` cütü hər iki sessiya id-sində
+qeydiyyatdadır (`Room.trades map[uint32]*tradeState`). executeTrade
+**verify-then-transfer** edir: əvvəl hər iki tərəfin itemi və yerini
+yoxlayır, sonra tək mutex altında transfer. Disconnect → `remove()`
+→ `endTrade(PartnerLeft)` → rollback + inventar resync. Item
+itkisi/kopyalanması struktural olaraq mümkün deyil.
+
+**World Router (TDD §6).** `Manager.SwitchPlayer(srcRoom, sess, world,
+doorID)`: köhnə otaqda sync save → leave; hədəf Room tap/yarat
+(LRU-ya görə otaqlar yaddaşda saxlanılır); sessiya **rebind** olunur
+(`SetRoom`) — WS/UDP transportu bağlantını qorumadan paketlər yeni
+otaya yönəlir. Klientə yeni `LOGIN_OK` + `WORLD_DATA` gedir.
+
+**Chat (TDD §5).** `cmdChat` prosessoru: lokal yayım radiusu ~20 tile
+(bubble + jurnal), `/bc` bütün otaqlara (`Manager` Broadcast),
+`broadcast_cost` gems server tərəfində çıxılır.
+
+## 7. Nəzərdən keçiriləcək risklər / gələcək plan
 
 * UDP üzərində şifrələmə: produksiyada DTLS və ya QUIC (+HMAC seq) — planlaşdırılıb
 * Snapshot delta-kompressiyası (hazırda full-AOI; 10k CCU üçün delta lazım olacaq)
 * Dünya şardinqi (bir dünyanın seqmentləri ayrı aktyorlarda)
 * Login/Chat ayrı servis kimi (interfeyslər hazır)
 * Fizika tick-rate 60Hz-ə qaldırıla bilər (config: `SIM_RATE`)
+* Part 5: anti-bot (interval analizi, captcha), klient anti-cheat hash,
+  RBAC rollar + admin komandaları, audit log + wealth alert, /reload

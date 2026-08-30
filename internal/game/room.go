@@ -146,6 +146,12 @@ func (m *Manager) PlantStats() (planted, spliced, harvested int64) {
 	return m.plantsPlanted.Load(), m.plantsSpliced.Load(), m.plantsHarvested.Load()
 }
 
+// Part4Stats reports lock/trade/chat/world-switch counters (TDD Part 4).
+func (m *Manager) Part4Stats() (locksPlaced, locksBroken, tradesDone, tradesFailed, chats, broadcasts, worldSwitches int64) {
+	return m.locksPlaced.Load(), m.locksBroken.Load(), m.tradesDone.Load(),
+		m.tradesFailed.Load(), m.chatsSeen.Load(), m.broadcasts.Load(), m.worldSwitches.Load()
+}
+
 // RoomInfo is a point-in-time copy of room status for observability.
 type RoomInfo struct {
 	Name      string `json:"name"`
