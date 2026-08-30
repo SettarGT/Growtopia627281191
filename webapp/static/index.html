@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GT Core — Part 5 Test Mühiti</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ======================= LOGIN OVERLAY ======================= -->
+<div id="loginOverlay" class="overlay">
+  <div class="login-card">
+    <div class="brand">
+      <div class="brand-mark"></div>
+      <div>
+        <h1>GT CORE <span class="ver">PART 5</span></h1>
+        <p>Anti-bot · captcha · RBAC · audit · hot-reload — müdafiə zirehi</p>
+      </div>
+    </div>
+
+    <div class="storage" id="storageInfo">serverə qoşulur…</div>
+
+    <label>İstifadəçi adı
+      <input id="username" maxlength="16" autocomplete="username" spellcheck="false" placeholder="məs: Settar">
+    </label>
+    <label>Şifrə
+      <input id="password" type="password" maxlength="64" autocomplete="current-password" placeholder="minimum 6 simvol">
+    </label>
+
+    <div class="btnrow">
+      <button id="loginBtn" class="btn primary">Daxil ol</button>
+      <button id="registerBtn" class="btn">Qeydiyyat</button>
+    </div>
+
+    <div id="loginStatus" class="login-status"></div>
+
+    <div class="hints">
+      <p>· Şifrələr <b>Argon2id</b> ilə salt-lanaraq saxlanılır</p>
+      <p>· Oturum <b>JWT</b> tokeni ilə idarə olunur, brauzerdə saxlanılır</p>
+      <p>· Cihaz kimliyi (HWID) avtomatik yaradılır və baza ilə əlaqələndirilir</p>
+      <p>· Item datası <b>/items.json</b>-dən yüklənir — recompile lazım deyil</p>
+      <p>· Ticarət <b>atomik tranzaksiya</b> ilə — kəsintidə rollback</p>
+      <p>· Anti-bot: eyni-ms interval analizi → <b>captcha</b> → kick</p>
+      <p>· RBAC rollar + <b>/ban /mute /kick /tp /invisible /spawnitem</b></p>
+      <p>· Kilidlər O(1) zəncirlə yoxlanır · qapılar dünya keçidi verir</p>
+    </div>
+  </div>
+</div>
+
+<!-- ======================= GAME CANVAS ======================= -->
+<canvas id="game"></canvas>
+
+<!-- ======================= HUD ======================= -->
+<div id="hud" class="hidden">
+  <div class="hud-box">
+    <div class="hud-row"><span class="k">DÜNYA</span><span id="hWorld" class="v">–</span></div>
+    <div class="hud-row"><span class="k">PING</span><span id="hPing" class="v">–</span></div>
+    <div class="hud-row"><span class="k">SESSION</span><span id="hSess" class="v">–</span></div>
+    <div class="hud-row"><span class="k">SERVER TICK</span><span id="hTick" class="v">–</span></div>
+    <div class="hud-row"><span class="k">ONLAYN</span><span id="hOnline" class="v">–</span></div>
+    <div class="hud-row"><span class="k">RUBBERBAND</span><span id="hCorr" class="v warn">0</span></div>
+    <div class="hud-row"><span class="k">YERDƏ ITEM</span><span id="hDrops" class="v">0</span></div>
+    <div class="hud-row"><span class="k">BİTKİ</span><span id="hPlants" class="v">0</span></div>
+    <div class="hud-row"><span class="k">GEMS</span><span id="hGems" class="v">0</span></div>
+    <div class="hud-row"><span class="k">TRAFFIC</span><span id="hTraffic" class="v">–</span></div>
+  </div>
+
+  <div class="hud-box debug">
+    <div class="hud-title">ANTI-CHEAT SİNAMƏSİ</div>
+    <label class="toggle">
+      <input type="checkbox" id="hackSpeed">
+      <span>Speedhack simulyasiya (10 blok/san klientdə)</span>
+    </label>
+    <label class="toggle">
+      <input type="checkbox" id="hackPunch">
+      <span>Uzaqdan vurma hacki (reach limiti görmə)</span>
+    </label>
+    <div class="hud-note">Server yalnız 3 blok/san icazə verir — kub geri çəkiləcək.</div>
+  </div>
+
+  <div class="hud-box controls">
+    <div class="hud-title">İDARƏ</div>
+    <div class="hud-row"><span class="k">A / D</span><span class="v">hərəkət</span></div>
+    <div class="hud-row"><span class="k">W / SPACE</span><span class="v">tullan</span></div>
+    <div class="hud-row"><span class="k">SOL KLİK</span><span class="v">bloka vur / ağacı yığ</span></div>
+    <div class="hud-row"><span class="k">SAĞ KLİK</span><span class="v">seçili bloku qoy / toxumu ək</span></div>
+    <div class="hud-row"><span class="k">1 … 9</span><span class="v">hotbar seçimi</span></div>
+    <div class="hud-row"><span class="k">I / E</span><span class="v">inventar pəncərəsi (16 slot)</span></div>
+    <div class="hud-row"><span class="k">Q</span><span class="v">seçili itemi yerə at</span></div>
+    <div class="hud-row"><span class="k">TOXUM</span><span class="v">boş xana + altında qatı blok</span></div>
+    <div class="hud-row"><span class="k">CALAQ</span><span class="v">əkilmiş toxumun üstünə ikinci toxum (101+107→106!)</span></div>
+    <div class="hud-row"><span class="k">LAVA</span><span class="v warn">zərər + itələmə!</span></div>
+    <div class="hud-row"><span class="k">ENTER</span><span class="v">chat yaz (/bc, /find, /trade)</span></div>
+    <div class="hud-row"><span class="k">L</span><span class="v">kilid paneli (icazələr)</span></div>
+    <div class="hud-row"><span class="k">QAPI</span><span class="v">üstünə düş / klikla → keç</span></div>
+    <div class="hud-row"><span class="k">I → MAĞAZA</span><span class="v">gems ilə WL al · compress</span></div>
+    <div class="hud-row"><span class="k">MOD+</span><span class="v">/ban /mute /kick /tp /invisible</span></div>
+    <div class="hud-row"><span class="k">ADMIN+</span><span class="v">/spawnitem /reload /maintenance on</span></div>
+    <div class="hud-row"><span class="k">STATUS</span><span class="v"><a href="/status" target="_blank">server paneli ↗</a></span></div>
+  </div>
+</div>
+
+<!-- ======================= HOTBAR ======================= -->
+<div id="hotbar" class="hotbar"></div>
+
+<!-- ======================= INVENTORY PANEL (Part 3) ======================= -->
+<div id="invPanel" class="inv-panel hidden"></div>
+
+<!-- ======================= PART 4 UI ======================= -->
+<!-- chat jurnalı + girişi -->
+<div id="chatLog" class="chat-log"></div>
+<input id="chatInput" class="chat-input hidden" maxlength="255" placeholder="mesaj /  /bc /find /trade /ping /help" spellcheck="false" autocomplete="off">
+
+<!-- ticarət pəncərəsi -->
+<div id="tradePanel" class="trade-panel hidden"></div>
+
+<!-- kilid paneli -->
+<div id="lockPanel" class="lock-panel hidden"></div>
+
+<!-- ümumi modal -->
+<div id="modal" class="modal hidden"></div>
+
+<!-- ======================= TOASTS (Part 3) ======================= -->
+<div id="toasts" class="toasts"></div>
+
+<div id="netBanner" class="net-banner hidden">qoşulur…</div>
+
+<script src="client.js"></script>
+</body>
+</html>

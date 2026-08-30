@@ -1,0 +1,46 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: gtuser
+      POSTGRES_PASSWORD: gt_pass_change_me
+      POSTGRES_DB: gtcore
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gtuser -d gtcore"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+
+  gameserver:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8080
+      DATABASE_URL: postgres://gtuser:gt_pass_change_me@postgres:5432/gtcore
+      REDIS_ADDR: redis:6379
+      WORLD_NAME: start
+      # güclü dəyərlər təyin edin:
+      JWT_SECRET: change-me-to-a-long-random-secret
+      ADMIN_TOKEN: change-me-admin-token
+    ports:
+      - "8080:8080/tcp"   # HTTP + WebSocket
+      - "8080:8080/udp"   # oyun protokolu (UDP)
+    restart: unless-stopped
+
+volumes:
+  pgdata:

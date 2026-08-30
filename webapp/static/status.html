@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GT CORE — Server Paneli</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#30363d; --ink:#e6edf3; --dim:#8b949e; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--ink); font-family:var(--mono); font-size:13px; padding:18px; }
+  h1 { font-size:15px; letter-spacing:1px; margin-bottom:4px; }
+  h1 .live { color:var(--ok); font-size:11px; }
+  .sub { color:var(--dim); font-size:11px; margin-bottom:16px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:12px; margin-bottom:12px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; }
+  .panel h2 { font-size:10px; letter-spacing:1.6px; color:var(--dim); margin-bottom:10px; text-transform:uppercase; }
+  .row { display:flex; justify-content:space-between; padding:3px 0; }
+  .row b { font-weight:700; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  .term { background:#010409; border:1px solid var(--line); border-radius:8px; padding:12px; height:340px; overflow-y:auto; font-size:12px; line-height:1.55; white-space:pre-wrap; word-break:break-all; }
+  .term .t { color:var(--dim); } .term .l { font-weight:700; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:400; font-size:10px; letter-spacing:1px; text-transform:uppercase; }
+  .spark { display:flex; align-items:flex-end; gap:1px; height:60px; margin-top:6px; }
+  .spark div { background:#1f6feb; min-width:2px; flex:1; border-radius:1px 1px 0 0; }
+  .spark.out div { background:#3fb950; }
+  .admin { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
+  .admin input { background:#010409; border:1px solid var(--line); color:var(--ink); border-radius:6px; padding:7px 9px; font-family:var(--mono); font-size:12px; }
+  .admin input:focus { outline:none; border-color:#1f6feb; }
+  .admin button { background:#21262d; border:1px solid var(--line); color:var(--ink); border-radius:6px; padding:7px 12px; font-family:var(--mono); font-size:12px; cursor:pointer; }
+  .admin button:hover { border-color:#1f6feb; }
+  #adminResult { font-size:11px; margin-top:6px; color:var(--warn); min-height:14px; }
+  a { color:#58a6ff; }
+</style>
+</head>
+<body>
+<h1>GT CORE — CANLI SERVER PANELİ <span class="live">● LIVE</span></h1>
+<div class="sub">Part 1-4 · Server-Authoritative MMO onurğası · <a href="/">test mühitinə qayıt →</a></div>
+
+<div class="grid">
+  <div class="panel">
+    <h2>Server</h2>
+    <div class="row"><span>Uptime</span><b id="uptime">–</b></div>
+    <div class="row"><span>Sessions (TCP+UDP)</span><b id="sessions" class="ok">–</b></div>
+    <div class="row"><span>Redis presence</span><b id="presence">–</b></div>
+    <div class="row"><span>Storage</span><b id="storage">–</b></div>
+    <div class="row"><span>Goroutines</span><b id="goroutines">–</b></div>
+    <div class="row"><span>Heap</span><b id="heap">–</b></div>
+    <div class="row"><span>Go</span><b id="goversion">–</b></div>
+  </div>
+
+  <div class="panel">
+    <h2>Traffic (packet/s)</h2>
+    <div class="row"><span>IN (klientdən → server)</span><b id="ppsin" class="ok">–</b></div>
+    <div class="row"><span>OUT (server → klient)</span><b id="ppsout" class="ok">–</b></div>
+    <div class="row"><span>IN KB/s</span><b id="kbsin">–</b></div>
+    <div class="row"><span>OUT KB/s</span><b id="kbsout">–</b></div>
+    <div class="row"><span>Total packets</span><b id="pkttotal">–</b></div>
+    <div class="spark" id="sparkIn"></div>
+  </div>
+
+  <div class="panel">
+    <h2>Təhlükəsizlik / Anti-Cheat</h2>
+    <div class="row"><span>Login OK / Fail</span><b id="logins">–</b></div>
+    <div class="row"><span>Kick: rate limit</span><b id="kickRate" class="warn">0</b></div>
+    <div class="row"><span>Kick: protokol</span><b id="kickProto" class="warn">0</b></div>
+    <div class="row"><span>Malformed paket</span><b id="malformed">0</b></div>
+    <div class="row"><span>Spoofed session ID (UDP)</span><b id="spoofed">0</b></div>
+    <div class="row"><span>Dropped UDP (login xarici)</span><b id="dropped">0</b></div>
+  </div>
+
+  <div class="panel">
+    <h2>Dünyalar (RAM) və Save</h2>
+    <div id="worlds"><div class="row"><span>–</span></div></div>
+    <div class="row" style="margin-top:8px"><span>Save sayı / son müddət</span><b id="saves">–</b></div>
+    <div class="row"><span>Son blob (raw→zlib)</span><b id="blob">–</b></div>
+    <div class="row"><span>Compression</span><b id="ratio" class="ok">–</b></div>
+  </div>
+
+  <div class="panel">
+    <h2>Part 2: Drop / Place statistikası</h2>
+    <div class="row"><span>Drop yaradıldı (ümumi)</span><b id="dropSpawn" class="ok">0</b></div>
+    <div class="row"><span>Drop yığıldı (ümumi)</span><b id="dropPick" class="ok">0</b></div>
+    <div class="row"><span>Qəbul olunan place</span><b id="placeOK" class="ok">0</b></div>
+    <div class="row"><span>Rədd olunan place</span><b id="placeRej" class="warn">0</b></div>
+    <div class="row"><span>Rədd olunan punch (reach/vuruş)</span><b id="punchRej" class="warn">0</b></div>
+  </div>
+
+  <div class="panel">
+    <h2>Part 4: Kilid / Ticarət / Chat</h2>
+    <div class="row"><span>Kilid qoyuldu</span><b id="locksPlaced" class="ok">0</b></div>
+    <div class="row"><span>Kilid qırıldı</span><b id="locksBroken" class="ok">0</b></div>
+    <div class="row"><span>Uğurlu ticarət</span><b id="tradesDone" class="ok">0</b></div>
+    <div class="row"><span>Rollback-lənən ticarət</span><b id="tradesFailed" class="warn">0</b></div>
+    <div class="row"><span>Chat mesajı</span><b id="chatsSeen" class="ok">0</b></div>
+    <div class="row"><span>/bc broadcast</span><b id="broadcasts" class="ok">0</b></div>
+    <div class="row"><span>Dünya keçidi</span><b id="worldSwitches" class="ok">0</b></div>
+  </div>
+</div>
+
+<div class="panel" style="margin-bottom:12px">
+  <h2>Qoşulmuş sessiyalar</h2>
+  <table>
+    <thead><tr><th>User</th><th>Transport</th><th>HWID</th><th>Addr</th><th>Paket ↓</th><th>Paket ↑</th><th>Drops</th><th>Başlanğıc</th></tr></thead>
+    <tbody id="sessTable"><tr><td colspan="8" style="color:var(--dim)">–</td></tr></tbody>
+  </table>
+</div>
+
+<div class="panel" style="margin-bottom:12px">
+  <h2>Server terminalı (canlı log)</h2>
+  <div class="term" id="term"></div>
+</div>
+
+<div class="panel">
+  <h2>Admin əməliyyatları</h2>
+  <div class="admin">
+    <input id="admToken" placeholder="admin token" style="width:220px" type="password">
+    <input id="admUser" placeholder="istifadəçi adı" style="width:150px">
+    <input id="admReason" placeholder="səbəb (ban üçün)" style="width:190px">
+    <button onclick="admAction('ban')">CIHAZI BANLA (HWID)</button>
+    <button onclick="admAction('unban')">Banı götür</button>
+    <button onclick="admAction('kick')">Sessionı at</button>
+    <button onclick="admAction('save')">İndi save et</button>
+  </div>
+  <div id="adminResult"></div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const term = $("term");
+let logLines = [];
+
+async function admAction(kind) {
+  const body = { username: $("admUser").value.trim(), reason: $("admReason").value.trim() };
+  const res = await fetch("/admin/" + kind, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Admin-Token": $("admToken").value },
+    body: JSON.stringify(body),
+  });
+  const j = await res.json().catch(() => ({}));
+  $("adminResult").textContent = `[${new Date().toLocaleTimeString()}] ${kind}: ${JSON.stringify(j)}`;
+}
+
+function fmtBytes(n) {
+  if (n == null) return "–";
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1048576).toFixed(2) + " MB";
+}
+
+async function tick() {
+  try {
+    const r = await fetch("/status.json", { cache: "no-store" });
+    const j = await r.json();
+
+    $("uptime").textContent = j.uptime;
+    $("sessions").textContent = j.sessions;
+    $("presence").textContent = j.online_presence < 0 ? "redis yoxdur" : j.online_presence;
+    $("storage").textContent = j.storage;
+    $("goroutines").textContent = j.runtime.goroutines;
+    $("heap").textContent = j.runtime.heap_mb + " MB";
+    $("goversion").textContent = j.runtime.go_version + " · " + j.runtime.num_cpu + " CPU";
+
+    $("ppsin").textContent = j.ppsin;
+    $("ppsout").textContent = j.ppsout;
+    $("kbsin").textContent = j.kbsin.toFixed(2);
+    $("kbsout").textContent = j.kbsout.toFixed(2);
+    $("pkttotal").textContent = (j.packets_in_total + j.packets_out_total).toLocaleString() +
+      " (↓" + j.packets_in_total.toLocaleString() + " ↑" + j.packets_out_total.toLocaleString() + ")";
+
+    $("logins").innerHTML = `<span class="ok">${j.logins_ok}</span> / <span class="warn">${j.logins_fail}</span>`;
+    $("kickRate").textContent = j.kicks.rate_limit;
+    $("kickProto").textContent = j.kicks.protocol;
+    $("malformed").textContent = j.malformed_packets;
+    $("spoofed").textContent = j.spoofed_packets;
+    $("dropped").textContent = j.dropped_udp;
+
+    // worlds
+    const w = j.worlds.map(x =>
+      `<div class="row"><span>${x.name} ${x.world_size}</span>
+        <span>oyunçu <b class="ok">${x.players}</b> · drop <b>${x.drops}</b> · rev ${x.revision} ${x.dirty ? '· <span class="warn">dəyişiklik gözləyir</span>' : ''} · save ${x.last_save}</span>
+      </div>`).join("");
+    if (j.drops) {
+      $("dropSpawn").textContent = j.drops.spawned.toLocaleString();
+      $("dropPick").textContent = j.drops.picked.toLocaleString();
+      $("placeOK").textContent = j.drops.places_ok.toLocaleString();
+      $("placeRej").textContent = j.drops.places_rejected.toLocaleString();
+      $("punchRej").textContent = j.drops.punches_rejected.toLocaleString();
+      if (j.part4) {
+        $("locksPlaced").textContent = j.part4.locks_placed.toLocaleString();
+        $("locksBroken").textContent = j.part4.locks_broken.toLocaleString();
+        $("tradesDone").textContent = j.part4.trades_done.toLocaleString();
+        $("tradesFailed").textContent = j.part4.trades_failed.toLocaleString();
+        $("chatsSeen").textContent = j.part4.chats.toLocaleString();
+        $("broadcasts").textContent = j.part4.broadcasts.toLocaleString();
+        $("worldSwitches").textContent = j.part4.world_switches.toLocaleString();
+      }
+    }
+    $("worlds").innerHTML = w || "<div class='row'><span>heç bir dünya yüklü deyil</span></div>";
+    $("saves").textContent = `${j.saves.total} / ${j.saves.last_ms} ms`;
+    $("blob").textContent = `${fmtBytes(j.saves.raw_bytes)} → ${fmtBytes(j.saves.blob_bytes)}`;
+    $("ratio").textContent = j.saves.raw_bytes ?
+      ((j.saves.blob_bytes / j.saves.raw_bytes) * 100).toFixed(1) + "%" : "–";
+
+    // sessions
+    $("sessTable").innerHTML = j.session_list.length
+      ? j.session_list.map(s => `<tr>
+          <td>${s.username}</td><td>${s.transport.toUpperCase()}</td><td>${s.hwid}</td><td>${s.addr}</td>
+          <td>${s.packets_in.toLocaleString()}</td><td>${s.packets_out.toLocaleString()}</td>
+          <td>${s.drops > 0 ? `<span class="warn">${s.drops}</span>` : 0}</td><td>${s.since}</td>
+        </tr>`).join("")
+      : "<tr><td colspan='8' style='color:var(--dim)'>boş — test klientindən qoşulun</td></tr>";
+
+    // sparkline
+    const maxIn = Math.max(10, ...j.history.map(h => h.ppsin));
+    $("sparkIn").innerHTML = j.history.slice(-90).map(h => {
+      const pct = Math.max(3, Math.round(h.ppsin / maxIn * 100));
+      return `<div style="height:${pct}%" title="${h.ppsin} pkt/s"></div>`;
+    }).join("");
+
+    // logs
+    const atBottom = term.scrollTop + term.clientHeight >= term.scrollHeight - 30;
+    term.innerHTML = j.recent_logs.map(l => colorize(l)).join("\n");
+    if (atBottom) term.scrollTop = term.scrollHeight;
+  } catch (e) {
+    $("uptime").textContent = "bağlantı xətası: " + e.message;
+  }
+}
+
+function colorize(line) {
+  let cls = "";
+  if (line.includes("ERROR")) cls = "bad";
+  else if (line.includes("WARN")) cls = "warn";
+  else if (line.includes("INFO")) cls = "";
+  const m = line.match(/^(\d\d:\d\d:\d\d)\s+(\S+)\s+(.*)$/);
+  if (m) return `<span class="t">${m[1]}</span> <span class="l ${cls}">${m[2]}</span> ${escapeHtml(m[3])}`;
+  return escapeHtml(line);
+}
+function escapeHtml(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>

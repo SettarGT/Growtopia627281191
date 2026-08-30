@@ -1,0 +1,374 @@
+:root {
+  --bg: #ffffff;
+  --ink: #111111;
+  --muted: #666666;
+  --line: #e2e2e2;
+  --accent: #0b62d6;
+  --warn: #c92a2a;
+  --ok: #128a45;
+  --mono: "SF Mono", "Cascadia Mono", Consolas, Menlo, monospace;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  height: 100%;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+  overflow: hidden;
+}
+
+canvas#game {
+  display: block;
+  width: 100vw;
+  height: 100vh;
+  background: var(--bg);
+  cursor: crosshair;
+}
+
+.hidden { display: none !important; }
+
+/* ================= LOGIN ================= */
+.overlay {
+  position: fixed; inset: 0;
+  background: rgba(255,255,255,.94);
+  backdrop-filter: blur(6px);
+  display: flex; align-items: center; justify-content: center;
+  z-index: 50;
+}
+.login-card {
+  width: 380px; max-width: 92vw;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 28px;
+  background: #fff;
+  box-shadow: 0 18px 60px rgba(0,0,0,.08);
+}
+.brand { display: flex; gap: 14px; align-items: center; margin-bottom: 18px; }
+.brand-mark {
+  width: 44px; height: 44px; border-radius: 10px;
+  background: linear-gradient(135deg, #0b62d6, #7bc0ff);
+}
+.brand h1 { font-size: 20px; letter-spacing: .5px; }
+.brand .ver {
+  font-family: var(--mono); font-size: 10px; color: #fff;
+  background: var(--ink); border-radius: 4px; padding: 2px 6px; vertical-align: middle;
+  margin-left: 6px;
+}
+.brand p { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.storage {
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+  border: 1px dashed var(--line); border-radius: 8px;
+  padding: 8px 10px; margin-bottom: 16px;
+}
+label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+input {
+  width: 100%; margin-top: 5px; padding: 11px 12px;
+  border: 1px solid var(--line); border-radius: 8px;
+  font-size: 15px; font-family: var(--mono);
+  outline: none; transition: border-color .15s;
+}
+input:focus { border-color: var(--accent); }
+.btnrow { display: flex; gap: 10px; margin-top: 4px; }
+.btn {
+  flex: 1; padding: 11px 0; border-radius: 8px; border: 1px solid var(--line);
+  background: #fff; color: var(--ink); font-size: 14px; font-weight: 600;
+  cursor: pointer; transition: all .15s;
+}
+.btn:hover { border-color: var(--ink); }
+.btn.primary { background: var(--ink); color: #fff; border-color: var(--ink); }
+.btn.primary:hover { background: #000; }
+.btn:disabled { opacity: .5; cursor: wait; }
+.login-status {
+  font-family: var(--mono); font-size: 12px; margin-top: 12px;
+  min-height: 16px; color: var(--warn);
+}
+.hints { margin-top: 18px; color: var(--muted); font-size: 11px; line-height: 1.7; }
+.hints b { color: var(--ink); }
+
+/* ================= HUD ================= */
+#hud {
+  position: fixed; top: 14px; left: 14px; z-index: 20;
+  display: flex; flex-direction: column; gap: 10px;
+  pointer-events: none;
+}
+.hud-box {
+  pointer-events: auto;
+  background: rgba(255,255,255,.92);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  min-width: 240px;
+  font-family: var(--mono);
+  font-size: 12px;
+  box-shadow: 0 4px 18px rgba(0,0,0,.05);
+}
+.hud-row { display: flex; justify-content: space-between; gap: 18px; line-height: 1.8; }
+.hud-row .k { color: var(--muted); font-size: 10px; letter-spacing: 1px; align-self: center; }
+.hud-row .v { font-weight: 700; }
+.hud-row .v.warn { color: var(--warn); }
+.hud-title {
+  font-size: 10px; letter-spacing: 1.4px; color: var(--muted);
+  margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--line);
+}
+.hud-box a { color: var(--accent); text-decoration: none; }
+.toggle { display: flex; gap: 8px; align-items: flex-start; font-size: 11px; color: var(--ink); line-height: 1.4; margin: 6px 0; cursor: pointer; }
+.toggle input { width: auto; margin: 0; accent-color: var(--warn); }
+.hud-note { margin-top: 6px; font-size: 10px; color: var(--muted); }
+
+.net-banner {
+  position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+  background: var(--ink); color: #fff; font-family: var(--mono);
+  font-size: 12px; padding: 8px 16px; border-radius: 8px; z-index: 30;
+}
+.net-banner.err { background: var(--warn); }
+
+/* ======================= HOTBAR (Part 2) ======================= */
+.hotbar {
+  position: fixed;
+  left: 50%; bottom: 16px;
+  transform: translateX(-50%);
+  display: flex; gap: 6px;
+  z-index: 25;
+  pointer-events: auto;
+}
+.hotbar .slot {
+  position: relative;
+  width: 52px; height: 52px;
+  background: rgba(255,255,255,.94);
+  border: 2px solid var(--line);
+  border-radius: 10px;
+  cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 4px 14px rgba(0,0,0,.10);
+  transition: transform .08s ease, border-color .08s ease;
+}
+.hotbar .slot:hover { transform: translateY(-2px); }
+.hotbar .slot.sel { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(11,98,214,.25); }
+.hotbar .slot.empty {
+  cursor: default; width: auto; padding: 0 14px;
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+}
+.hotbar .swatch {
+  width: 28px; height: 28px;
+  border: 2px solid rgba(0,0,0,.55);
+  border-radius: 6px;
+}
+.hotbar .cnt {
+  position: absolute; right: 4px; bottom: 2px;
+  font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--ink);
+  text-shadow: 0 1px 0 #fff;
+}
+.hotbar .num {
+  position: absolute; left: 5px; top: 2px;
+  font-family: var(--mono); font-size: 9px; color: var(--muted);
+}
+
+/* ======================= Part 3: inventar paneli + toast ==================== */
+.inv-panel {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  background: rgba(16, 20, 28, 0.94);
+  border: 1px solid rgba(126, 201, 126, 0.35);
+  border-radius: 10px;
+  padding: 14px 16px;
+  z-index: 60;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(6px);
+}
+.inv-panel.hidden { display: none; }
+.inv-title {
+  font: 700 13px ui-monospace, monospace;
+  color: #d7e6d7;
+  letter-spacing: 0.08em;
+  margin-bottom: 10px;
+}
+.inv-sub { color: #8fae8f; font-weight: 400; margin-left: 6px; }
+.inv-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 44px);
+  gap: 6px;
+}
+.inv-slot {
+  width: 44px; height: 44px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  display: flex; align-items: center; justify-content: center;
+  position: relative;
+  cursor: pointer;
+}
+.inv-slot:hover { border-color: rgba(126, 201, 126, 0.6); }
+.inv-slot.sel { border-color: #7ec97e; box-shadow: 0 0 0 2px rgba(126, 201, 126, 0.35); }
+.inv-slot.empty { cursor: default; }
+.inv-slot .cnt {
+  position: absolute; right: 3px; bottom: 1px;
+  font: 700 10px ui-monospace, monospace;
+  color: #fff; text-shadow: 0 1px 2px #000;
+}
+.inv-note {
+  margin-top: 10px;
+  font: 400 11px ui-monospace, monospace;
+  color: #7d8f7d;
+}
+.swatch.seed { border-radius: 50% 50% 50% 50% / 60% 60% 40% 40%; }
+.swatch.gem { border-radius: 3px; transform: rotate(45deg) scale(0.8); }
+
+/* toast bildirişləri */
+.toasts {
+  position: fixed;
+  left: 50%;
+  top: 74px;
+  transform: translateX(-50%);
+  display: flex; flex-direction: column; gap: 6px;
+  z-index: 70;
+  pointer-events: none;
+}
+.toast {
+  font: 600 13px ui-monospace, monospace;
+  padding: 8px 16px;
+  border-radius: 8px;
+  color: #f2f6f2;
+  background: rgba(20, 26, 36, 0.92);
+  border-left: 3px solid #8fae8f;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4);
+  animation: toast-in 0.22s ease-out;
+}
+.toast.warn { border-left-color: #e8b04a; color: #ffe9c2; }
+.toast.ok { border-left-color: #7ec97e; }
+.toast.info { border-left-color: #6aa7e8; }
+.toast.out { opacity: 0; transform: translateY(-8px); transition: all 0.3s; }
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(-10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* ==========================================================================
+   PART 4: chat, ticarət, kilid, modal, mağaza UI
+   ========================================================================== */
+.chat-log {
+  position: fixed; left: 12px; bottom: 86px;
+  width: 360px; max-height: 210px; overflow-y: auto;
+  pointer-events: none; z-index: 30;
+  font: 500 12.5px/1.45 system-ui, sans-serif;
+  text-shadow: 0 1px 2px rgba(0,0,0,0.9);
+}
+.chat-line { color: #e8f0f8; padding: 1px 4px; border-radius: 4px; }
+.chat-line b { color: #8ec9f5; }
+.chat-line.k1 { color: #d8b0f5; }   /* broadcast */
+.chat-line.k1 b { color: #b06fd8; }
+.chat-line.k2 { color: #ffd24a; }   /* sistem */
+
+.chat-input {
+  position: fixed; left: 12px; bottom: 56px;
+  width: 360px; z-index: 31;
+  padding: 8px 10px; border-radius: 8px;
+  border: 1px solid #3a4a5a; background: rgba(12,18,26,0.94);
+  color: #e8f0f8; font: 500 13px system-ui, sans-serif; outline: none;
+}
+.chat-input:focus { border-color: #4a90d9; box-shadow: 0 0 0 2px rgba(74,144,217,0.25); }
+
+/* ticarət pəncərəsi */
+.trade-panel {
+  position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  width: 640px; max-width: 94vw; max-height: 88vh; overflow-y: auto;
+  background: rgba(10,15,22,0.97); border: 1px solid #3a4a5a; border-radius: 12px;
+  padding: 14px 16px; z-index: 60; color: #e8f0f8;
+  box-shadow: 0 18px 50px rgba(0,0,0,0.55);
+  font: 500 13px system-ui, sans-serif;
+}
+.tr-title { display: flex; align-items: center; gap: 10px; font-weight: 800; letter-spacing: 0.5px; margin-bottom: 10px; }
+.tr-partner { color: #8ec9f5; }
+.tr-phase { font-weight: 600; font-size: 11px; padding: 2px 8px; border-radius: 10px; background: #234; }
+.tr-phase.locked { background: #7a2030; color: #ffb0b0; }
+.tr-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.tr-col-h { font-size: 11px; font-weight: 700; color: #9ab; margin: 6px 0 4px; }
+.tr-grid, .tr-inv-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+.tr-inv-grid { grid-template-columns: repeat(8, 1fr); }
+.tr-slot, .tr-inv-slot {
+  position: relative; height: 46px; border-radius: 8px;
+  background: rgba(255,255,255,0.05); border: 1px solid #2e3a48;
+  display: flex; align-items: center; justify-content: center; cursor: pointer;
+}
+.tr-slot.mine:hover, .tr-inv-slot:hover { border-color: #4a90d9; background: rgba(74,144,217,0.12); }
+.tr-slot.empty, .tr-inv-slot.empty { cursor: default; }
+.tr-inv { margin-top: 10px; }
+.tr-inv .tr-inv-grid { max-height: 120px; overflow-y: auto; }
+.tr-btns { display: flex; gap: 8px; margin-top: 12px; justify-content: flex-end; }
+.tr-btns .btn { padding: 8px 14px; }
+.tr-btns .btn[disabled] { opacity: 0.55; cursor: default; }
+
+/* kilid paneli */
+.lock-panel {
+  position: fixed; top: 70px; right: 12px; width: 300px;
+  background: rgba(10,15,22,0.97); border: 1px solid #3a4a5a; border-radius: 12px;
+  padding: 12px 14px; z-index: 60; color: #e8f0f8;
+  font: 500 13px system-ui, sans-serif;
+  box-shadow: 0 12px 40px rgba(0,0,0,0.5);
+}
+.lk-title { display: flex; align-items: center; gap: 8px; font-weight: 800; margin-bottom: 6px; }
+.lk-title .btn { margin-left: auto; }
+.lk-owner { color: #9ab; font-size: 12px; margin-bottom: 8px; }
+.lk-sec { font-size: 11px; font-weight: 700; color: #9ab; margin: 6px 0 4px; }
+.lk-access { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px; border-radius: 6px; background: rgba(255,255,255,0.05); margin-bottom: 4px; }
+.lk-empty { color: #789; font-size: 12px; padding: 4px 6px; }
+.lk-add { display: flex; gap: 6px; margin-top: 8px; }
+.lk-add input {
+  flex: 1; padding: 6px 8px; border-radius: 6px; border: 1px solid #3a4a5a;
+  background: #121a24; color: #e8f0f8; outline: none; font: 500 13px system-ui;
+}
+.lk-note { color: #789; font-size: 11px; margin-top: 8px; }
+
+/* ümumi modal */
+.modal {
+  position: fixed; inset: 0; z-index: 80;
+  background: rgba(4,8,14,0.62); backdrop-filter: blur(3px);
+  display: flex; align-items: center; justify-content: center;
+}
+.modal-card {
+  width: 420px; max-width: 92vw; max-height: 84vh; overflow-y: auto;
+  background: #101722; border: 1px solid #3a4a5a; border-radius: 14px;
+  padding: 16px 18px; color: #e8f0f8; font: 500 13px system-ui, sans-serif;
+  box-shadow: 0 24px 70px rgba(0,0,0,0.6);
+}
+.modal-title { font-weight: 800; letter-spacing: 0.5px; margin-bottom: 10px; font-size: 15px; }
+.modal-body label { display: block; margin: 10px 0; font-size: 12px; color: #9ab; }
+.modal-body input {
+  display: block; width: 100%; margin-top: 4px; padding: 8px 10px;
+  border-radius: 8px; border: 1px solid #3a4a5a; background: #0b121c;
+  color: #e8f0f8; outline: none; font: 500 13px system-ui;
+}
+.modal-body input:focus { border-color: #4a90d9; }
+.modal-hint { color: #789; font-size: 11.5px; margin-top: 10px; }
+.modal-btns { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+
+/* mağaza sətirləri */
+.st-row { display: flex; align-items: center; gap: 10px; padding: 8px 6px; border-radius: 8px; }
+.st-row:nth-child(even) { background: rgba(255,255,255,0.04); }
+.st-name { flex: 1; font-weight: 600; }
+.st-price { font-weight: 700; color: #7ef0c0; }
+
+/* inventar Part 4 paneli */
+.inv-p4bar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.inv-btn {
+  padding: 6px 10px; border-radius: 8px; border: 1px solid #3a4a5a;
+  background: #16202c; color: #cfe0ee; cursor: pointer;
+  font: 600 11.5px system-ui, sans-serif;
+}
+.inv-btn:hover:not([disabled]) { border-color: #4a90d9; color: #fff; }
+.inv-btn[disabled] { opacity: 0.4; cursor: default; }
+.inv-btn.store { background: #12322a; border-color: #2b6b52; color: #7ef0c0; }
+.btn.tiny { padding: 3px 8px; font-size: 11px; }
+.btn.danger { background: #5a1a24; border-color: #8a2a3a; color: #ffb0b0; }
+.btn.danger:hover { background: #7a2030; }
+
+/* ==========================================================================
+   PART 5: captcha, badge, maintenance UI
+   ========================================================================== */
+.cap-tree { display: flex; justify-content: center; margin: 10px 0; }
+.cap-tree canvas { border-radius: 10px; border: 1px solid #3a4a5a; }
+.cap-reason { color: #ffb070; font-size: 12px; text-align: center; }
+.chat-line b { font-weight: 700; }
