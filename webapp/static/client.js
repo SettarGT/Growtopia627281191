@@ -367,11 +367,17 @@ const flashes = new Map(); // key -> time
 
 function flashTile(tx, ty) { flashes.set(tx + "," + ty, performance.now()); }
 
+let lastPunchSent = 0;
+
 function punchTile(tx, ty) {
   if (!S.world || !S.running) return;
   const key = tx + "," + ty;
   const id = S.world.tile(tx, ty);
   if (id !== 1) return; // yalnız torpaq qırılır
+  // dürüst klient server cooldown-u (150ms) lokla hörmə edir
+  const nowMs = performance.now();
+  if (nowMs - lastPunchSent < 180) return;
+  lastPunchSent = nowMs;
 
   // reach (dürüst klient öz tərəfində yoxlayır; "hack" rejimi bunu keçir)
   const cx = tx * TILE + TILE / 2, cy = ty * TILE + TILE / 2;
