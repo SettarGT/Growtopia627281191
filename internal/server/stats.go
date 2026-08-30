@@ -125,6 +125,7 @@ type StatusJSON struct {
 	Drops          dropInfo          `json:"drops"`
 	Plants         plantInfo         `json:"plants"`
 	Part4          part4Info         `json:"part4"`
+	Part5          part5Info         `json:"part5"`
 	SessionList    []SessionView     `json:"session_list"`
 	RecentLogs     []string          `json:"recent_logs"`
 	Runtime        runtimeInfo       `json:"runtime"`
@@ -154,6 +155,30 @@ type plantInfo struct {
 	Planted   int64 `json:"planted"`
 	Spliced   int64 `json:"spliced"`
 	Harvested int64 `json:"harvested"`
+}
+
+type part5Info struct {
+	Maintenance  bool        `json:"maintenance"`
+	Captchas     int64       `json:"captchas_issued"`
+	BotSuspects  int64       `json:"bot_suspects"`
+	WealthAlerts int64       `json:"wealth_alerts"`
+	Mutes        int64       `json:"mutes"`
+	IPBansTotal  int64       `json:"ip_bans_total"`
+	IPBansActive int         `json:"ip_bans_active"`
+	ClientHash   string      `json:"client_hash_enabled"`
+	RecentAudit  []auditView `json:"recent_audit"`
+}
+
+type auditView struct {
+	TS      string `json:"ts"`
+	Event   string `json:"event"`
+	Actor   string `json:"actor"`
+	Target  string `json:"target"`
+	ItemID  int    `json:"item_id"`
+	Count   int    `json:"count"`
+	IP      string `json:"ip"`
+	HWID    string `json:"hwid"`
+	Details string `json:"details"`
 }
 
 type part4Info struct {

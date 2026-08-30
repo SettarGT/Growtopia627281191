@@ -1,4 +1,4 @@
-# ARXİTEKTURA — Texniki Dizayn Sənədi (Part 1-4)
+# ARXİTEKTURA — Texniki Dizayn Sənədi (Part 1-5)
 
 Bu sənəd TDD-nin 5 modulunun kodda HARADA və NECƏ həll olunduğunu izah edir
 və gələcək hissələr (Part 2+) üçün miqyaslanma yolunu göstərir.
@@ -248,6 +248,39 @@ otaya yönəlir. Klientə yeni `LOGIN_OK` + `WORLD_DATA` gedir.
 **Chat (TDD §5).** `cmdChat` prosessoru: lokal yayım radiusu ~20 tile
 (bubble + jurnal), `/bc` bütün otaqlara (`Manager` Broadcast),
 `broadcast_cost` gems server tərəfində çıxılır.
+
+## 6c. Part 5: anti-bot, RBAC, audit və operasiya qatı
+
+```
+WS/UDP paket → handlePacket
+                 ├─ authed? ─── LOGIN → doWSLogin → registerSession
+                 │                                ├─ maintenance qapısı (rola görə)
+                 │                                └─ IPGuard.Join (max 3/IP)
+                 ├─ ACTION paketi → IPGuard.AllowAction (30/san/IP)
+                 │                    └─ aşma → IP ban → kickAllFromIP
+                 └─ CLIENT_HASH → sha256 müqayisə → KICK 12 (modifikasiya)
+
+Room aktyoru (hər dünya):
+  punch/place → antibotOnPunch/Place (cooldown-dan ƏVVƏL)
+                 ├─ eyni-ms interval ≥ 20 → triggerCaptcha(reason 0)
+                 └─ eyni xana 30 dəq → triggerCaptcha(reason 1)
+  simulate() → captcha vaxtı bitdi → KICK ("bot")
+  chat() → mute qapısı → adminCommand (RBAC) → audit
+
+Manager:
+  sessIdx (sessiya reyestri: rol, dünya, invisible)
+  audit ring (256, IP+HWID ilə) → /admin/audit
+  alertStaff → evStaffAlert → yalnız Moderator+ snapshot-a çatır
+  SetMaintenance → evMaintenance → zərif kick; Join qapısı
+  ReloadItems → ItemDB.SwapFrom (atomik pointer dəyişimi)
+```
+
+Rol axını: `User.Role (DB)` → auth → `Session.role` → `playerEnt.role` →
+LoginOK(son bayt) + snapshot `extra` + ChatMsg `role` → klient badge/rəng.
+Canlı dəyişim `/setrole` (Developer) — `evSetRole` eventi otaqda dərhal
+tətbiq olunur.
+
+Ətraflı: `docs/MILESTONE-PART5.md`.
 
 ## 7. Nəzərdən keçiriləcək risklər / gələcək plan
 

@@ -41,6 +41,9 @@ const (
 	C2SSwitchWorld byte = 0x10 // başqa dünyaya keç
 	C2SStoreBuy    byte = 0x11 // mağazadan gems ilə satın al
 	C2SCompress    byte = 0x12 // WL↔DL↔BGL compress / decompress
+	// --- Part 5 ---
+	C2SClientHash    byte = 0x13 // klient öz SHA-256 bütövlük hash-ini göndərir
+	C2SCaptchaAnswer byte = 0x14 // bot-suspect captcha cavabı
 )
 
 // Server -> Client
@@ -67,6 +70,8 @@ const (
 	S2CLockInfo    byte = 0x93 // kilid məlumatı (sahib + access list)
 	S2CTileDeny    byte = 0x94 // icazəsiz əməliyyat — qırmızı "punch effect" işarəsi
 	S2CDoorInfo    byte = 0x95 // qapı atributları (sahib redaktə üçün / şifrə sorğusu)
+	// --- Part 5 ---
+	S2CCaptcha byte = 0x96 // bot-suspect: vizual captcha çağırışı
 )
 
 // ---------------------------------------------------------------------------
@@ -82,7 +87,7 @@ const (
 )
 
 const (
-	ProtocolVersion uint16 = 4
+	ProtocolVersion uint16 = 5
 
 	MinUsernameLen = 3
 	MaxUsernameLen = 16
@@ -131,6 +136,10 @@ const (
 	FailBadUsername    byte = 7
 	FailTooManyAttempt byte = 8
 	FailRateLimit      byte = 9
+	// --- Part 5 ---
+	FailIPLimit        byte = 10 // eyni IP-dən çox hesab (multi-boxing limiti)
+	FailMaintenance    byte = 11 // texniki fasilə rejimi — adi oyunçular keçmir
+	FailClientModified byte = 12 // klient hash-i uyğun gəlmir (modifikasiya)
 )
 
 // Entity state bits (snapshot).
@@ -157,13 +166,17 @@ const (
 	NotifySpliced        byte = 6 // calaq ugurludur
 	NotifyHarvested      byte = 7 // ağac yığıldı
 	// --- Part 4 ---
-	NotifyLocked       byte = 8  // bu ərazi kilidlidir — icazən yoxdur
-	NotifyTradeNoRoom  byte = 9  // tərəfdaşın inventarı doludur
-	NotifyBadChat      byte = 10 // chat mesajı rədd edildi (spam / boş)
-	NotifyNotEnoughGems byte = 11 // kifayət qədər gems yoxdur
+	NotifyLocked         byte = 8  // bu ərazi kilidlidir — icazən yoxdur
+	NotifyTradeNoRoom    byte = 9  // tərəfdaşın inventarı doludur
+	NotifyBadChat        byte = 10 // chat mesajı rədd edildi (spam / boş)
+	NotifyNotEnoughGems  byte = 11 // kifayət qədər gems yoxdur
 	NotifyNotEnoughItems byte = 12 // kifayət qədər item yoxdur
-	NotifyDoorWrongPass byte = 13 // qapı şifrəsi yanlışdır
-	NotifyWorldFull    byte = 14 // hədəf dünya doludur / mövcud deyil
+	NotifyDoorWrongPass  byte = 13 // qapı şifrəsi yanlışdır
+	NotifyWorldFull      byte = 14 // hədəf dünya doludur / mövcud deyil
+	// --- Part 5 ---
+	NotifyMuted        byte = 15 // siz mute-lənmisiniz — chat qadağası
+	NotifyCaptchaWrong byte = 16 // captcha cavabı yanlışdır
+	NotifyNoPermission byte = 17 // bu komanda üçün icazəniz yoxdur
 )
 
 // Part 4: kilid access idarəsi (C2SLockManage.Action).
@@ -193,11 +206,35 @@ const (
 	TradeError       byte = 3 // validasiya xətası → rollback
 )
 
+// Part 5: istifadəçi rolları (RBAC) — Player/VIP/Moderator/Admin/Developer.
+const (
+	RolePlayer    byte = 0
+	RoleVIP       byte = 1
+	RoleModerator byte = 2
+	RoleAdmin     byte = 3
+	RoleDeveloper byte = 4
+)
+
+// RoleName returns the display name of a role.
+func RoleName(r byte) string {
+	switch r {
+	case RoleVIP:
+		return "VIP"
+	case RoleModerator:
+		return "Moderator"
+	case RoleAdmin:
+		return "Admin"
+	case RoleDeveloper:
+		return "Developer"
+	}
+	return "Player"
+}
+
 // Part 4: chat mesaj növü (S2CChat.Kind).
 const (
-	ChatLocal    byte = 0 // eyni dünya, radius daxilində
+	ChatLocal     byte = 0 // eyni dünya, radius daxilində
 	ChatBroadcast byte = 1 // /bc — bütün serverə
-	ChatSystem   byte = 2 // sistem cavabı (/ping, /find, xətalar)
+	ChatSystem    byte = 2 // sistem cavabı (/ping, /find, xətalar)
 )
 
 // ErrMalformed is returned when a packet cannot be decoded.
@@ -220,7 +257,7 @@ func NewWriter(id byte) *Writer {
 	return &Writer{b: b}
 }
 
-func (w *Writer) U8(v byte) *Writer   { w.b = append(w.b, v); return w }
+func (w *Writer) U8(v byte) *Writer { w.b = append(w.b, v); return w }
 func (w *Writer) U16(v uint16) *Writer {
 	w.b = binary.LittleEndian.AppendUint16(w.b, v)
 	return w
@@ -426,7 +463,7 @@ func DecodeInput(b []byte) (*Input, error) {
 
 // Ping is the RTT measurement packet (C2SPing).
 type Ping struct {
-	SessionID uint32
+	SessionID  uint32
 	ClientTime uint32 // ms, wraps around
 }
 
@@ -613,6 +650,7 @@ type LoginOK struct {
 	WorldH        uint16
 	SimRate       uint16 // server simulation Hz
 	SnapshotEvery uint16 // snapshot sent every N sim ticks
+	Role          byte   // Part 5: RBAC rolu (badge/rəng üçün)
 }
 
 // Encode serializes the login-ok packet.
@@ -621,7 +659,7 @@ func (p LoginOK) Encode() []byte {
 	w.U32(p.SessionID).U32(p.PlayerID).Str(p.Token)
 	w.I16(p.SpawnX).I16(p.SpawnY)
 	w.Str(p.WorldName).U16(p.WorldW).U16(p.WorldH)
-	w.U16(p.SimRate).U16(p.SnapshotEvery)
+	w.U16(p.SimRate).U16(p.SnapshotEvery).U8(p.Role)
 	return w.Packet()
 }
 
@@ -671,7 +709,7 @@ type Entity struct {
 	X     int16
 	Y     int16
 	State byte
-	Extra byte // v2: drop item id; v3: 0 (drop item-ı DropSpawn paketindən al)
+	Extra byte // v2: drop item id; v3+: 0; Part 5 (v5): oyunçu entity-si üçün RBAC rolu
 }
 
 // Snapshot is the authoritative world state broadcast (S2CSnapshot).
@@ -814,10 +852,10 @@ func DecodeBlockUpdate(b []byte) (*BlockUpdate, error) {
 // TileDamage broadcasts the damage state of a tile (crack overlay).
 // Damage is 0..100 percent; 0 means fully healed (cracks cleared).
 type TileDamage struct {
-	TileX   uint16
-	TileY   uint16
-	Layer   byte
-	Damage  byte // 0-100
+	TileX  uint16
+	TileY  uint16
+	Layer  byte
+	Damage byte // 0-100
 }
 
 // Encode serializes the tile-damage packet.
@@ -1147,11 +1185,12 @@ type ChatMsg struct {
 	Name     string
 	Text     string
 	Kind     byte // ChatLocal / ChatBroadcast / ChatSystem
+	Role     byte // Part 5: göndərənin rolu (badge/rəng üçün; sistem=0)
 }
 
 // Encode serializes the S2C chat packet.
 func (p ChatMsg) Encode() []byte {
-	return NewWriter(S2CChat).U32(p.EntityID).Str(p.Name).Str(p.Text).U8(p.Kind).Packet()
+	return NewWriter(S2CChat).U32(p.EntityID).Str(p.Name).Str(p.Text).U8(p.Kind).U8(p.Role).Packet()
 }
 
 // DecodeChatMsg parses an S2CChat payload.
@@ -1175,6 +1214,12 @@ func DecodeChatMsg(b []byte) (*ChatMsg, error) {
 	}
 	if p.Kind, err = r.U8(); err != nil {
 		return nil, err
+	}
+	// Part 5: son bayt roldur (yalnız varsa oxu — köhnə paketlər üçün 0)
+	if r.Remaining() >= 1 {
+		if p.Role, err = r.U8(); err != nil {
+			return nil, err
+		}
 	}
 	return p, nil
 }
@@ -1344,12 +1389,12 @@ type TradeItem struct {
 
 // TradeState — S2C: ticarət pəncərəsinin tam vəziyyəti (hər dəyişiklikdə göndərilir).
 type TradeState struct {
-	Phase       byte // TradePhaseOffer / TradePhaseLock
-	PartnerName string
-	YouAccepted byte
+	Phase        byte // TradePhaseOffer / TradePhaseLock
+	PartnerName  string
+	YouAccepted  byte
 	TheyAccepted byte
-	YouItems    []TradeItem
-	TheyItems   []TradeItem
+	YouItems     []TradeItem
+	TheyItems    []TradeItem
 }
 
 // Encode serializes the trade state packet.
@@ -1461,7 +1506,7 @@ type LockManage struct {
 	SessionID uint32
 	TileX     uint16
 	TileY     uint16
-	Action    byte   // LockAddAccess / LockRemoveAccess
+	Action    byte // LockAddAccess / LockRemoveAccess
 	Username  string
 }
 
@@ -1824,6 +1869,108 @@ func DecodeCompress(b []byte) (*Compress, error) {
 		return nil, err
 	}
 	if p.Count, err = r.U16(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// ---------------------------------------------------------------------------
+// Part 5 paketləri (protokol v5) — anti-bot, client hash, captcha
+// ---------------------------------------------------------------------------
+
+// ClientHash — C2S: klient öz icra faylının / resurslarının SHA-256
+// bütövlük hash-ini göndərir (TDD Part 5 §2). Server tərəfdə gözlənilən
+// dəyərlə müqayisə olunur; uyğun gəlmirsə bağlantı rədd edilir.
+type ClientHash struct {
+	SessionID uint32
+	Hash      string // 64 hex simvol (SHA-256)
+}
+
+// Encode serializes the client hash packet.
+func (p ClientHash) Encode() []byte {
+	return NewWriter(C2SClientHash).U32(p.SessionID).Str(p.Hash).Packet()
+}
+
+// DecodeClientHash parses a C2SClientHash payload.
+func DecodeClientHash(b []byte) (*ClientHash, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2SClientHash {
+		return nil, fmt.Errorf("%w: expected C2SClientHash, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &ClientHash{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.Hash, err = r.Str(128); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// CaptchaAnswer — C2S: captcha çağırışına cavab (3 rəqəmli kod).
+type CaptchaAnswer struct {
+	SessionID uint32
+	Code      string
+}
+
+// Encode serializes the captcha answer packet.
+func (p CaptchaAnswer) Encode() []byte {
+	return NewWriter(C2SCaptchaAnswer).U32(p.SessionID).Str(p.Code).Packet()
+}
+
+// DecodeCaptchaAnswer parses a C2SCaptchaAnswer payload.
+func DecodeCaptchaAnswer(b []byte) (*CaptchaAnswer, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2SCaptchaAnswer {
+		return nil, fmt.Errorf("%w: expected C2SCaptchaAnswer, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &CaptchaAnswer{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.Code, err = r.Str(8); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// Captcha — S2C: bot-suspect aşkarlandı → vizual captcha çağırışı.
+// Klient kodu "ağacın üstündə" göstərir; Seconds ərzində düzgün cavab
+// gəlmədikdə oyunçu serverdən atılır (TDD Part 5 §1).
+type Captcha struct {
+	Code    string // 3 rəqəmli kod (vizual olaraq göstərilir)
+	Reason  byte   // 0 = interval analizi (auto-clicker), 1 = auto-farm
+	Seconds byte   // cavab üçün saniyə (standart 60)
+}
+
+// Encode serializes the captcha packet.
+func (p Captcha) Encode() []byte {
+	return NewWriter(S2CCaptcha).Str(p.Code).U8(p.Reason).U8(p.Seconds).Packet()
+}
+
+// DecodeCaptcha parses an S2CCaptcha payload.
+func DecodeCaptcha(b []byte) (*Captcha, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CCaptcha {
+		return nil, fmt.Errorf("%w: expected S2CCaptcha, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &Captcha{}
+	if p.Code, err = r.Str(8); err != nil {
+		return nil, err
+	}
+	if p.Reason, err = r.U8(); err != nil {
+		return nil, err
+	}
+	if p.Seconds, err = r.U8(); err != nil {
 		return nil, err
 	}
 	return p, nil

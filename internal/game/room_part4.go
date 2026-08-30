@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/settargt/gtcore/internal/protocol"
+	"github.com/settargt/gtcore/internal/store"
 )
 
 // ---------------------------------------------------------------------------
@@ -603,6 +604,19 @@ func (r *Room) executeTrade(t *tradeState) {
 	plA.invDirty = true
 	plB.invDirty = true
 
+	// Part 5 (TDD §4): "kim kimə nə verdi" audit qeydləri
+	offerStr := func(offer map[uint16]uint16) string {
+		parts := make([]string, 0, len(offer))
+		for id, c := range offer {
+			parts = append(parts, fmt.Sprintf("%s×%d", r.mgr.db.ItemName(id), c))
+		}
+		return strings.Join(parts, ", ")
+	}
+	if sa, ok := r.sessions[t.a]; ok {
+		r.auditFor(sa, "trade", plB.name, 0, 0,
+			"A verdi: ["+offerStr(t.offerA)+"] · A aldı: ["+offerStr(t.offerB)+"]")
+	}
+
 	if s, ok := r.sessions[t.a]; ok {
 		r.sendInventory(s, plA)
 	}
@@ -611,6 +625,12 @@ func (r *Room) executeTrade(t *tradeState) {
 	}
 	r.mgr.tradesDone.Add(1)
 	r.endTrade(t, protocol.TradeDone)
+	if sa, ok := r.sessions[t.a]; ok {
+		r.checkWealth(sa, plA)
+	}
+	if sb, ok := r.sessions[t.b]; ok {
+		r.checkWealth(sb, plB)
+	}
 	r.log.Info("trade completed", "a", plA.name, "b", plB.name,
 		"aItems", len(t.offerA), "bItems", len(t.offerB))
 }
@@ -641,15 +661,27 @@ func (r *Room) chat(sess SessionRef, p protocol.Chat) {
 		sess.Send(protocol.Notify{Code: protocol.NotifyBadChat}.Encode())
 		return
 	}
+	// Part 5 (TDD §3): mute-li oyunçu chatda yaza bilməz
+	if until := r.mgr.mutedUntil(pl.userID); !until.IsZero() {
+		sess.Send(protocol.Notify{Code: protocol.NotifyMuted}.Encode())
+		r.sysChat(sess, "siz mute-lənibsiz — "+until.Format("15:04:05")+" qədər")
+		return
+	}
 	pl.lastChat = now
 	r.mgr.chatsSeen.Add(1)
 
 	if strings.HasPrefix(text, "/") {
+		fields := strings.Fields(text)
+		// Part 5: admin əmrləri əvvəlcədən yoxlanılır (RBAC)
+		if len(fields) > 0 && r.adminCommand(sess, pl, fields) {
+			return
+		}
 		r.command(sess, pl, text)
 		return
 	}
-	// lokal chat: radius daxilindəki oyunçular
-	pkt := protocol.ChatMsg{EntityID: sess.ID(), Name: pl.name, Text: text, Kind: protocol.ChatLocal}.Encode()
+	// lokal chat: radius daxilindəki oyunçular (+ Part 5 rolu)
+	pkt := protocol.ChatMsg{EntityID: sess.ID(), Name: pl.name, Text: text,
+		Kind: protocol.ChatLocal, Role: pl.role}.Encode()
 	r2 := chatRadiusPx * chatRadiusPx // distPx kvadrat qaytarır
 	for id, other := range r.players {
 		if s, ok := r.sessions[id]; ok {
@@ -875,12 +907,16 @@ func (m *Manager) presenceDel(userID int64) {
 }
 
 // findPlayer — adla onlayn axtarış (case-insensitive). Dünya adı qaytarır.
+// Part 5: görünməz moderatorlar /find-da da gizli qalır.
 func (m *Manager) findPlayer(name string) (string, bool) {
-	m.presenceMu.Lock()
-	defer m.presenceMu.Unlock()
-	for _, e := range m.presence {
-		if strings.EqualFold(e.Name, name) {
-			return e.World, true
+	m.sessMu.Lock()
+	defer m.sessMu.Unlock()
+	for _, si := range m.sessIdx {
+		if strings.EqualFold(si.Name, name) {
+			if si.Invisible {
+				return "", false
+			}
+			return si.World, true
 		}
 	}
 	return "", false
@@ -946,6 +982,11 @@ func (m *Manager) SwitchPlayer(from *Room, sess SessionRef, worldName, doorID st
 	// sessiya artıq yeni otağa bağlı — gələcək paketlər oraya gedir
 	sess.SetRoom(room)
 	m.worldSwitches.Add(1)
+	// Part 5: cross-room reyestr + audit qeydi
+	m.sessUpdateWorld(id, worldName)
+	m.audit(store.AuditEntry{Event: "world_switch", Actor: sess.Username(),
+		Target: worldName, IP: sessIP(sess), HWID: sess.HWID(),
+		Details: "doorID=" + doorID})
 	m.log.Info("world switch", "user", sess.Username(), "from", from.name, "to", worldName, "door", doorID)
 }
 
@@ -1055,6 +1096,9 @@ func (r *Room) storeBuy(sess SessionRef, p protocol.StoreBuy) {
 	r.sendInventory(sess, pl)
 	r.sysChat(sess, fmt.Sprintf("satın alındı: %s ×%d (%d gems)",
 		r.mgr.db.ItemName(p.ItemID), added, total))
+	r.auditFor(sess, "store_buy", "", int(p.ItemID), int(count),
+		fmt.Sprintf("%d gems ödənildi", total))
+	r.checkWealth(sess, pl)
 	r.log.Info("store buy", "by", pl.name, "item", p.ItemID, "count", count, "gems", total)
 }
 

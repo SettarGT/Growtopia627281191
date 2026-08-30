@@ -9,9 +9,9 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"os"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -88,14 +88,14 @@ func newTestServer(t *testing.T) (*Server, *store.FileStore) {
 		DataDir: dir, WorldName: "start",
 		SimRate: 30, SnapshotEvery: 1,
 		SaveInterval: 50 * time.Millisecond, UnloadAfter: time.Hour,
-		JWTSecret:      "e2e-test-secret-key-32-bytes!!!!!!",
-		JWTTTL:         time.Hour,
-		AdminToken:     "e2e-admin-token",
-		Argon2Time:     1, Argon2MemoryMB: 8, Argon2Threads: 1,
-		MaxSessions:    100,
-		RateLimitRate:  90, RateLimitBurst: 180,
-		LoginRate:      0.05, LoginBurst: 5,
-		UDPAllowLogin:  true,
+		JWTSecret:  "e2e-test-secret-key-32-bytes!!!!!!",
+		JWTTTL:     time.Hour,
+		AdminToken: "e2e-admin-token",
+		Argon2Time: 1, Argon2MemoryMB: 8, Argon2Threads: 1,
+		MaxSessions:   100,
+		RateLimitRate: 90, RateLimitBurst: 180,
+		LoginRate: 0.05, LoginBurst: 5,
+		UDPAllowLogin:   true,
 		MaxLoginWorkers: 2,
 	}
 	ring := NewLogRing(nil, 100)

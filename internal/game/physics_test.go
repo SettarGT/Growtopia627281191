@@ -14,7 +14,7 @@ func (flatWorld) HeightTiles() int        { return 54 }
 // TDD §1: server riyazi olaraq yalnız 3 blok/san hərəkət icazə verməlidir.
 func TestSpeedLimitIsEnforced(t *testing.T) {
 	w := flatWorld{}
-	p := &PlayerState{X: 16 * TileSize, Y: 49 * TileSize - PlayerH}
+	p := &PlayerState{X: 16 * TileSize, Y: 49*TileSize - PlayerH}
 	dt := 1.0 / 30
 	for i := 0; i < 300; i++ { // 10 seconds of held input
 		p.Step(InputRight, w, dt)

@@ -49,6 +49,12 @@ type Config struct {
 	UDPAllowLogin   bool // allow password logins over plain UDP (demo)
 	MaxLoginWorkers int
 
+	// --- Part 5 (TDD §1, §2, §5) ---
+	ClientHash    string        // gözlənilən klient SHA-256; "auto" = client.js hash-i; boş = deaktiv
+	IPMaxSessions int           // eyni IP-dən maksimum paralel hesab (multi-boxing limiti)
+	IPActionPPS   float64       // ACTION paket/ saniyə limiti (INPUT/PING istisna)
+	IPBanDuration time.Duration // limiti pozan IP-nin blok müddəti
+
 	// Observability
 	LogPackets bool
 }
@@ -63,6 +69,10 @@ func FromEnv() (*Config, error) {
 		RedisDB:         envInt("REDIS_DB", 0),
 		DataDir:         env("DATA_DIR", "./data"),
 		ItemsFile:       env("ITEMS_FILE", "config/items.json"),
+		ClientHash:      env("CLIENT_HASH", ""),
+		IPMaxSessions:   envInt("IP_MAX_SESSIONS", 3),
+		IPActionPPS:     envFloat("IP_ACTION_PPS", 30),
+		IPBanDuration:   envDur("IP_BAN_DURATION", time.Hour),
 		WorldName:       env("WORLD_NAME", "start"),
 		SimRate:         envInt("SIM_RATE", 30),
 		SnapshotEvery:   envInt("SNAPSHOT_EVERY", 1),

@@ -21,10 +21,10 @@ import (
 type ItemType string
 
 const (
-	TypeBlock      ItemType = "block"       // yerə qoyulan blok
-	TypeSeed       ItemType = "seed"        // əkilən toxum
-	TypeCurrency   ItemType = "currency"    // gems kimi valyuta (qoyulmur)
-	TypeWorldObject ItemType = "world"      // qırılmaz dünya obyekti (əsas qapı)
+	TypeBlock       ItemType = "block"    // yerə qoyulan blok
+	TypeSeed        ItemType = "seed"     // əkilən toxum
+	TypeCurrency    ItemType = "currency" // gems kimi valyuta (qoyulmur)
+	TypeWorldObject ItemType = "world"    // qırılmaz dünya obyekti (əsas qapı)
 	// Part 4+: JSON-da qəbul olunur, davranışları sonrakı mərhələlərdə gəlir.
 	TypeClothing   ItemType = "clothing"
 	TypeTool       ItemType = "tool"
@@ -34,24 +34,24 @@ const (
 
 // ItemDef — bir əşyanın bütün struktur parametrləri (TDD §1).
 type ItemDef struct {
-	ID         uint16   `json:"id"`
-	Name       string   `json:"name"`
-	Type       ItemType `json:"type"`
-	Rarity     int      `json:"rarity"`      // 1-99 (1 = adi, 99 = ən nadir)
-	MaxStack   int      `json:"max_stack"`   // bir slotda maksimum say (standart 200)
-	Hits       int      `json:"hits"`        // qırmaq üçün vuruş sayı (0 = qırılmaz)
-	Layer      byte     `json:"layer"`       // blok üçün: 0=fg, 1=bg, 2=overlay
-	Solid      bool     `json:"solid"`       // AABB collision-a girir (yalnız fg)
-	Hazard     bool     `json:"hazard"`      // lava kimi zərər verir
-	DropSelf   bool     `json:"drop_self"`   // qırılınca özü item kimi düşür
-	GrowTime   int      `json:"grow_time"`   // toxum üçün: böyümə müddəti (saniyə)
-	GrowsItem  uint16   `json:"grows_item"`  // toxum hansı blokun ağacını verir
+	ID        uint16   `json:"id"`
+	Name      string   `json:"name"`
+	Type      ItemType `json:"type"`
+	Rarity    int      `json:"rarity"`     // 1-99 (1 = adi, 99 = ən nadir)
+	MaxStack  int      `json:"max_stack"`  // bir slotda maksimum say (standart 200)
+	Hits      int      `json:"hits"`       // qırmaq üçün vuruş sayı (0 = qırılmaz)
+	Layer     byte     `json:"layer"`      // blok üçün: 0=fg, 1=bg, 2=overlay
+	Solid     bool     `json:"solid"`      // AABB collision-a girir (yalnız fg)
+	Hazard    bool     `json:"hazard"`     // lava kimi zərər verir
+	DropSelf  bool     `json:"drop_self"`  // qırılınca özü item kimi düşür
+	GrowTime  int      `json:"grow_time"`  // toxum üçün: böyümə müddəti (saniyə)
+	GrowsItem uint16   `json:"grows_item"` // toxum hansı blokun ağacını verir
 	// --- Part 4 (TDD §2): kilidlər və valyuta compress ---
-	LockRadius int      `json:"lock_radius"` // kilid üçün: 0 = World Lock (bütün dünya), >0 = radius (xana)
-	PacksInto  uint16   `json:"packs_into"`  // compress: PacksCount ədəd bu item → 1 ədəd PacksInto
-	PacksCount int      `json:"packs_count"` // compress nisbəti (standart 100)
-	Color      string   `json:"color"`       // render üçün (klient istifadə edir)
-	Edge       string   `json:"edge"`        // render kənar rəngi
+	LockRadius int    `json:"lock_radius"` // kilid üçün: 0 = World Lock (bütün dünya), >0 = radius (xana)
+	PacksInto  uint16 `json:"packs_into"`  // compress: PacksCount ədəd bu item → 1 ədəd PacksInto
+	PacksCount int    `json:"packs_count"` // compress nisbəti (standart 100)
+	Color      string `json:"color"`       // render üçün (klient istifadə edir)
+	Edge       string `json:"edge"`        // render kənar rəngi
 }
 
 // SpliceRecipe — iki toxumun calaq nəticəsi (TDD §4).
@@ -73,26 +73,26 @@ func newSpliceKey(a, b uint16) spliceKey {
 
 // itemFile is the on-disk JSON shape.
 type itemFile struct {
-	Version    int                      `json:"version"`
-	MaxSlots   int                      `json:"max_slots"`   // inventar slot sayı (standart 16)
-	Items      []ItemDef                `json:"items"`
-	Splices    []SpliceRecipe           `json:"splices"`
-	StarterKit map[string]uint16        `json:"starter_kit"` // itemID (string) -> count
-	Store      map[string]int           `json:"store"`       // itemID (string) -> gems qiyməti (TDD Part 4 §3)
-	BroadcastCost int                   `json:"broadcast_cost"` // /bc komandasının gems qiyməti (standart 50)
+	Version       int               `json:"version"`
+	MaxSlots      int               `json:"max_slots"` // inventar slot sayı (standart 16)
+	Items         []ItemDef         `json:"items"`
+	Splices       []SpliceRecipe    `json:"splices"`
+	StarterKit    map[string]uint16 `json:"starter_kit"`    // itemID (string) -> count
+	Store         map[string]int    `json:"store"`          // itemID (string) -> gems qiyməti (TDD Part 4 §3)
+	BroadcastCost int               `json:"broadcast_cost"` // /bc komandasının gems qiyməti (standart 50)
 }
 
 // ItemDB — RAM-da saxlanan avtoritet baza + O(1) calaq xəritəsi.
 type ItemDB struct {
-	mu        sync.RWMutex
-	items     map[uint16]*ItemDef
-	splices   map[spliceKey]uint16
-	byName    map[string]uint16
-	maxSlots  int
+	mu         sync.RWMutex
+	items      map[uint16]*ItemDef
+	splices    map[spliceKey]uint16
+	byName     map[string]uint16
+	maxSlots   int
 	starterKit map[uint16]uint16
 
 	// Part 4: mağaza qiymətləri (gems) + /bc xərci
-	store        map[uint16]int
+	store         map[uint16]int
 	broadcastCost int
 
 	// byte-id lookup cədvəlləri (dünya tile-ları 1 baytdır → massiv O(1)):
@@ -119,12 +119,12 @@ const (
 
 // Part 4 (TDD §2) — kilid item id-ləri.
 const (
-	ItemWorldLock  uint16 = 20 // World Lock — bütün dünyanı alır
-	ItemDiamLock   uint16 = 21 // Diamond Lock — 100 World Lock-un compress forması
-	ItemGemLock    uint16 = 22 // Blue Gem Lock — 100 Diamond Lock-un compress forması
-	ItemSmallLock  uint16 = 23 // Small Lock — qoyulduğu nöqtədən 4×4 (radius 2)
-	ItemBigLock    uint16 = 24 // Big Lock — qoyulduğu nöqtədən 10×10 (radius 5)
-	ItemHugeLock   uint16 = 25 // Huge Lock — qoyulduğu nöqtədən 20×20 (radius 10)
+	ItemWorldLock uint16 = 20 // World Lock — bütün dünyanı alır
+	ItemDiamLock  uint16 = 21 // Diamond Lock — 100 World Lock-un compress forması
+	ItemGemLock   uint16 = 22 // Blue Gem Lock — 100 Diamond Lock-un compress forması
+	ItemSmallLock uint16 = 23 // Small Lock — qoyulduğu nöqtədən 4×4 (radius 2)
+	ItemBigLock   uint16 = 24 // Big Lock — qoyulduğu nöqtədən 10×10 (radius 5)
+	ItemHugeLock  uint16 = 25 // Huge Lock — qoyulduğu nöqtədən 20×20 (radius 10)
 )
 
 // Kilid bloklarının tile id-ləri (id == item id).
@@ -177,8 +177,8 @@ func defaultStarterKit() map[uint16]uint16 {
 	return map[uint16]uint16{
 		1: 500, 3: 10, 5: 2, 7: 10, // bloklar (500 torpaq — trade demo üçün)
 		101: 5, 107: 5, // toxumlar — calaq demo dərhal işləsin
-		10:  2000, // gems — Store demo (2000 gems = 1 WL)
-		20:  1, // 1 World Lock — kilid demo (dev starter)
+		10: 2000, // gems — Store demo (2000 gems = 1 WL)
+		20: 1,    // 1 World Lock — kilid demo (dev starter)
 	}
 }
 
@@ -530,6 +530,59 @@ func (db *ItemDB) TileName(id byte) string {
 }
 
 // ItemName — item adı.
+// Count — item definiyalarının sayı (reload hesabatı üçün).
+func (db *ItemDB) Count() int {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return len(db.items)
+}
+
+// SwapFrom — başqa ItemDB-nin məzmununu bu obyektə atomik köçürür
+// (write lock altında). Otaqlar eyni pointer-i saxladığı üçün hot-reload
+// heç bir bağlantını pozmur (TDD Part 5 §5).
+func (db *ItemDB) SwapFrom(other *ItemDB) {
+	other.mu.RLock()
+	items := make(map[uint16]*ItemDef, len(other.items))
+	for k, v := range other.items {
+		cp := *v
+		items[k] = &cp
+	}
+	splices := make(map[spliceKey]uint16, len(other.splices))
+	for k, v := range other.splices {
+		splices[k] = v
+	}
+	byName := make(map[string]uint16, len(other.byName))
+	for k, v := range other.byName {
+		byName[k] = v
+	}
+	starter := make(map[uint16]uint16, len(other.starterKit))
+	for k, v := range other.starterKit {
+		starter[k] = v
+	}
+	storeM := make(map[uint16]int, len(other.store))
+	for k, v := range other.store {
+		storeM[k] = v
+	}
+	maxSlots, bc := other.maxSlots, other.broadcastCost
+	tileSolid, tileHits := other.tileSolid, other.tileHits
+	tileHazard, tileDrop, tileKnown := other.tileHazard, other.tileDrop, other.tileKnown
+	other.mu.RUnlock()
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.items = items
+	db.splices = splices
+	db.byName = byName
+	db.starterKit = starter
+	db.store = storeM
+	db.maxSlots = maxSlots
+	db.broadcastCost = bc
+	db.tileSolid, db.tileHits = tileSolid, tileHits
+	db.tileHazard = tileHazard
+	db.tileDrop = tileDrop
+	db.tileKnown = tileKnown
+}
+
 func (db *ItemDB) ItemName(id uint16) string {
 	if d := db.Get(id); d != nil {
 		return d.Name

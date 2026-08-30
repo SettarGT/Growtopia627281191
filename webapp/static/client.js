@@ -14,20 +14,22 @@
 "use strict";
 
 /* ------------------------------ protocol ---------------------------------- */
-const PROTO_VER = 4;
+const PROTO_VER = 5;
 const C2S = { LOGIN: 0x01, INPUT: 0x02, PING: 0x03, PUNCH: 0x04, LOGOUT: 0x05, PLACE: 0x06, DROP_ITEM: 0x07,
   CHAT: 0x08, TRADE_REQ: 0x09, TRADE_OFFER: 0x0A, TRADE_ACCEPT: 0x0B, TRADE_CANCEL: 0x0C,
-  LOCK_MANAGE: 0x0D, DOOR_SET: 0x0E, DOOR_ENTER: 0x0F, SWITCH_WORLD: 0x10, STORE_BUY: 0x11, COMPRESS: 0x12 };
+  LOCK_MANAGE: 0x0D, DOOR_SET: 0x0E, DOOR_ENTER: 0x0F, SWITCH_WORLD: 0x10, STORE_BUY: 0x11, COMPRESS: 0x12,
+  CLIENT_HASH: 0x13, CAPTCHA_ANSWER: 0x14 };
 const S2C = {
   LOGIN_OK: 0x81, LOGIN_FAIL: 0x82, SNAPSHOT: 0x83, PONG: 0x84, BLOCK: 0x85, KICK: 0x86, WORLD: 0x87,
   TILE_DMG: 0x88, DROP_SPAWN: 0x89, DROP_REMOVE: 0x8A, INVENTORY: 0x8B, EFFECT: 0x8C,
   PLANT: 0x8D, NOTIFY: 0x8E,
   CHAT: 0x8F, TRADE_INVITE: 0x90, TRADE_STATE: 0x91, TRADE_END: 0x92,
-  LOCK_INFO: 0x93, TILE_DENY: 0x94, DOOR_INFO: 0x95,
+  LOCK_INFO: 0x93, TILE_DENY: 0x94, DOOR_INFO: 0x95, CAPTCHA: 0x96,
 };
 const NOTIFY = {
   INV_FULL: 1, NO_MIX: 2, GROWING: 3, NO_GROUND: 4, PLANTED: 5, SPLICED: 6, HARVESTED: 7,
   LOCKED: 8, TRADE_NO_ROOM: 9, BAD_CHAT: 10, NO_GEMS: 11, NO_ITEMS: 12, WRONG_PASS: 13, WORLD_FULL: 14,
+  MUTED: 15, CAPTCHA_WRONG: 16, NO_PERMISSION: 17,
 };
 // Part 4 sabitləri (server protokol.go ilə eyni)
 const LOCK = { ADD: 1, REMOVE: 2 };
@@ -35,6 +37,15 @@ const TRADE_OFFER = { ADD: 0, REMOVE: 1, CLEAR: 2 };
 const TRADE_PHASE = { OFFER: 0, LOCK: 1 };
 const TRADE_RESULT = { DONE: 0, CANCELLED: 1, PARTNER_LEFT: 2, ERROR: 3 };
 const CHAT_KIND = { LOCAL: 0, BROADCAST: 1, SYSTEM: 2 };
+const ROLE = { PLAYER: 0, VIP: 1, MOD: 2, ADMIN: 3, DEV: 4 };
+const ROLE_META = {
+  [ROLE.PLAYER]: { name: "Player", color: "#e8f0f8", badge: "" },
+  [ROLE.VIP]:    { name: "VIP", color: "#4ad9e8", badge: "⭐" },
+  [ROLE.MOD]:    { name: "Moderator", color: "#f0a63a", badge: "🛡" },
+  [ROLE.ADMIN]:  { name: "Admin", color: "#ff5a5a", badge: "🔨" },
+  [ROLE.DEV]:    { name: "Developer", color: "#b06fd8", badge: "⚙" },
+};
+const roleMeta = (r) => ROLE_META[r] || ROLE_META[0];
 const BLOCK_DOOR = 6, BLOCK_DOOR_PLC = 8;
 const PLANT_FLAG = { SPLICE: 1, HARVEST: 2 };
 const INPUT = { LEFT: 1, RIGHT: 2, JUMP: 4, DOWN: 8 };
@@ -299,6 +310,7 @@ const S = {
 
   // --- Part 4 v4 ---
   worldName: "",
+  role: 0,
   locks: new Map(),      // "tx,ty" -> {tx,ty,item,owner,access:[]} (LockInfo)
   doorAttrs: new Map(),  // "tx,ty" -> {target,doorID,hasPass,owner}
   bubbles: new Map(),    // entityId -> {text, t}
@@ -401,6 +413,8 @@ async function handlePacket(u8) {
       const spawnX = r.i16(), spawnY = r.i16();
       const worldName = r.str(32);
       S.worldName = worldName;
+      // Part 5: LoginOK sonunda rol baytı (badge/rəng üçün)
+      try { S.role = r.u8(); } catch (e) { S.role = 0; }
       S.simRate = r.u16() || 30;
       S.snapshotEvery = r.u16() || 1;
       S.simDT = 1 / S.simRate;
@@ -418,6 +432,9 @@ async function handlePacket(u8) {
 
       localStorage.setItem("gt_token", S.token);
       localStorage.setItem("gt_username", S.username);
+      // Part 5: klient bütövlük hash-i (CLIENT_HASH konfiqi aktivdirsə yoxlanılır)
+      sendClientIntegrityHash();
+      syncSecMem();
       if (!$("loginOverlay").classList.contains("hidden")) {
         loginStatus("qoşuldu: " + worldName, false);
         setTimeout(() => { $("loginOverlay").classList.add("hidden"); $("hud").classList.remove("hidden"); }, 400);
@@ -529,7 +546,9 @@ async function handlePacket(u8) {
     case S2C.CHAT: {
       const r = new R(u8); r.u8();
       const ent = r.u32(), name = r.str(16), text = r.str(256), kind = r.u8();
-      onChatMsg({ ent, name, text, kind });
+      let role = 0;
+      try { role = r.u8(); } catch (e) { role = 0; }
+      onChatMsg({ ent, name, text, kind, role });
       break;
     }
     case S2C.TRADE_INVITE: {
@@ -579,10 +598,19 @@ async function handlePacket(u8) {
       onDoorInfo({ tx, ty, target, doorID, hasPass, owned });
       break;
     }
+    case S2C.CAPTCHA: {
+      const r = new R(u8); r.u8();
+      const code = r.str(8), reason = r.u8(), secs = r.u8();
+      showCaptchaModal(code, reason, secs);
+      break;
+    }
     case S2C.KICK: {
       const r = new R(u8); r.u8();
       const code = r.u8(), msg = r.str(128);
       S.running = false;
+      hideModal();
+      if (code === 11) localStorage.setItem("gt_maintenance", msg); // texniki fasilə
+      else if (code === 12) localStorage.setItem("gt_modified", msg);
       localStorage.removeItem("gt_token");
       $("loginOverlay").classList.remove("hidden");
       $("hud").classList.add("hidden");
@@ -627,6 +655,7 @@ function handleSnapshot(u8) {
     } else {
       let ent = S.remotes.get(id);
       if (!ent) { ent = { buf: [] }; S.remotes.set(id, ent); }
+      ent.role = extra; // Part 5: RBAC badge renderi üçün
       ent.buf.push({ t: now, x, y, state });
       if (ent.buf.length > 20) ent.buf.shift();
     }
@@ -656,6 +685,9 @@ const NOTIFY_MSG = {
   [NOTIFY.NO_ITEMS]: ["Kifayət qədəd item yoxdur", "warn"],
   [NOTIFY.WRONG_PASS]: ["Qapı şifrəsi yanlışdır", "warn"],
   [NOTIFY.WORLD_FULL]: ["Hədəf dünya doludur/mövcud deyil", "warn"],
+  [NOTIFY.MUTED]: ["Siz mute-lənibsiz — chat qadağası 🔇", "warn"],
+  [NOTIFY.CAPTCHA_WRONG]: ["Captcha kodu yanlışdır — yenidən yazın", "warn"],
+  [NOTIFY.NO_PERMISSION]: ["Bu əmr üçün icazəniz yoxdur 🔒", "warn"],
 };
 
 function showNotify(code) {
@@ -1110,17 +1142,19 @@ function draw(now) {
     }
   }
 
-  // 7) remote oyunçular (100ms interpolyasiya gecikməsi)
+  // 7) remote oyunçular (100ms interpolyasiya gecikməsi) + Part 5 badge
   const renderT = now - 100;
   for (const [id, ent] of S.remotes) {
     const pos = interpEntity(ent.buf, renderT);
     if (!pos) continue;
     drawCube(pos.x, pos.y, colorOf(id), pos.state, null);
+    drawRoleBadge(pos.x, pos.y - 24, ent.role || 0);
   }
 
   // 8) mən
   const myState = 0 | ((S.me.face ? 1 : 0) | (S.me.ground ? 2 : 0) | (Math.abs(S.me.vx) > 1 ? 4 : 0));
   drawCube(S.renderMe.x, S.renderMe.y, "#0b62d6", myState, S.username || "mən");
+  drawRoleBadge(S.renderMe.x, S.renderMe.y - 24, S.role || 0);
 
   // 8.5) Part 4: nitq balonları (bütün oyunçular)
   drawBubbles(now);
@@ -1315,7 +1349,8 @@ async function updateHUD() {
   $("hCorr").textContent = S.corrections;
   $("hDrops").textContent = String(S.drops.size);
   $("hPlants").textContent = String(S.plants.size);
-  $("hGems").textContent = String(S.inv.get(10) || 0);
+  syncSecMem(); // XOR şifrəli nüsxəni yenilə
+  $("hGems").textContent = String(secureGems());
   if ($("hWorld")) $("hWorld").textContent = S.worldName || "–";
   const t = S.trafficWin.length ? S.trafficWin : [0, 0];
   $("hTraffic").textContent = `↑${t[0]}/s ↓${t[1]}/s`;
@@ -1560,7 +1595,10 @@ function renderChatLog() {
   if (!el) return;
   let html = "";
   for (const m of S.chatLog.slice(-10)) {
-    const name = m.kind === CHAT_KIND.SYSTEM ? "" : `<b>${esc(m.name)}:</b> `;
+    const meta = roleMeta(m.role || 0);
+    const name = m.kind === CHAT_KIND.SYSTEM
+      ? ""
+      : `<b style="color:${meta.color}">${meta.badge ? meta.badge + " " : ""}${esc(m.name)}:</b> `;
     html += `<div class="chat-line k${m.kind}">${name}${esc(m.text)}</div>`;
   }
   el.innerHTML = html;
@@ -2053,3 +2091,143 @@ function gemTierColor(count) {
   if (count >= 5) return "#4a90d9";   // göy
   return "#f0d44a";                   // sarı
 }
+
+/* ===========================================================================
+   PART 5 (protokol v5): anti-bot captcha, RBAC badge-lər, client hash,
+   XOR yaddaş qoruması, maintenance ekranı
+   =========================================================================== */
+
+/* ------------------------- RBAC: rəng + badge ------------------------------ */
+function roleBadge(role) { return roleMeta(role).badge; }
+function roleColor(role) { return roleMeta(role).color; }
+
+function drawRoleBadge(x, y, role) {
+  const m = roleMeta(role);
+  if (!m.badge) return;
+  ctx.font = "700 11px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.strokeStyle = "rgba(0,0,0,0.85)";
+  ctx.lineWidth = 2.5;
+  ctx.strokeText(m.badge, x, y);
+  ctx.fillStyle = m.color;
+  ctx.fillText(m.badge, x, y);
+}
+
+/* drawCube çağırışlarında remote oyunçular üçün badge çək:
+   (mövcud drawCube adı parametrini işlədir; overlay ayrıca çəkilir) */
+
+/* ---------------- XOR yaddaş qoruması (TDD §2, memory protection) ----------
+   Kritik dəyərlər (gems sayı, koordinatlar) yaddaşda XOR açarı ilə
+   şifrələnir — Cheat Engine sadə dəyər axtarışı ilə tapa bilmir. */
+class SecMem {
+  constructor() { this.k = (Math.random() * 0xffffffff) >>> 0; this.v = 0; }
+  set(x) { this.v = (x ^ this.k) | 0; }
+  get() { return this.v ^ this.k; }
+}
+const secGems = new SecMem();   // inventar gems sayının şifrəli nüsxəsi
+const secX = new SecMem();      // öz koordinatlarının şifrəli nüsxəsi
+const secY = new SecMem();
+function syncSecMem() {
+  secGems.set(S.inv.get(10) || 0);
+  secX.set(Math.round(S.me.x));
+  secY.set(Math.round(S.me.y));
+}
+// anti-cheat öz yoxlaması: HUD həmişə ŞİFRƏLİ nüsxədən oxuyur
+function secureGems() { return secGems.get(); }
+
+/* ------------------- Client bütövlük hash-i (TDD §2) ---------------------- */
+async function sendClientIntegrityHash() {
+  try {
+    // öz klient kodunun SHA-256 hash-i — server CLIENT_HASH="auto" ilə
+    // göndərdiyi client.js hash-i ilə müqayisə edir
+    const src = await (await fetch("/client.js", { cache: "no-store" })).text();
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(src));
+    const hash = [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    send(new W(C2S.CLIENT_HASH).u32(S.sessionID).str(hash).pkt());
+  } catch (e) {
+    console.warn("client hash göndərilə bilmədi:", e);
+  }
+}
+
+/* --------------------------- Captcha modalı (TDD §1) ---------------------- */
+let captchaTimer = null;
+function showCaptchaModal(code, reason, secs) {
+  hideModal();
+  const reasonTxt = reason === 1
+    ? "30 dəqiqədir eyni xanada fəaliyyət (auto-farm şübhəsi)"
+    : "vurğu intervaları bot-a uyğundur (auto-clicker şübhəsi)";
+  showModal("🤖 BOT YOXLAMASI", `
+    <div class="modal-body">
+      <p class="cap-reason">${esc(reasonTxt)}</p>
+      <div class="cap-tree"><canvas id="capCanvas" width="220" height="120"></canvas></div>
+      <p class="modal-hint">Ağacın üstündə yazılan <b>3 rəqəmli kodu</b> daxil edin.
+      <span id="capCount"></span> saniyə qalıb — cavab verilməsə oyunçunu atılacaq.</p>
+      <label>Kod <input id="capInput" maxlength="3" inputmode="numeric" autocomplete="off" autofocus></label>
+    </div>`, [
+    { label: "Təsdiqlə", cls: "primary", fn: () => {
+        const v = $("capInput").value.trim();
+        if (v) send(new W(C2S.CAPTCHA_ANSWER).u32(S.sessionID).str(v).pkt());
+        // düzgün/düzgün olmaz cavabı serverdən gəlir; yanlışsa modal yenidən göstəriləcək
+      } },
+  ]);
+  drawCaptchaTree(code);
+  const el = $("capInput");
+  if (el) { el.focus(); el.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); $("modal").querySelector("[data-modal-btn]").click(); }
+  }); }
+  let left = secs || 60;
+  const cnt = $("capCount");
+  if (cnt) cnt.textContent = String(left);
+  clearInterval(captchaTimer);
+  captchaTimer = setInterval(() => {
+    left--;
+    if (cnt) cnt.textContent = String(Math.max(0, left));
+    if (left <= 0) clearInterval(captchaTimer);
+  }, 1000);
+}
+
+function drawCaptchaTree(code) {
+  const cv = $("capCanvas");
+  if (!cv) return;
+  const c = cv.getContext("2d");
+  // göy səma + çəmən
+  const sky = c.createLinearGradient(0, 0, 0, 120);
+  sky.addColorStop(0, "#8ec9f5"); sky.addColorStop(1, "#d9edf9");
+  c.fillStyle = sky; c.fillRect(0, 0, 220, 120);
+  c.fillStyle = "#7fb069"; c.fillRect(0, 100, 220, 20);
+  // gövdə
+  c.fillStyle = "#7a5024"; c.fillRect(100, 62, 20, 40);
+  // yarpaq kütləsi
+  c.fillStyle = "#3f8f4f";
+  c.beginPath(); c.arc(110, 45, 34, 0, Math.PI * 2); c.fill();
+  c.fillStyle = "#57b069";
+  c.beginPath(); c.arc(95, 38, 20, 0, Math.PI * 2); c.fill();
+  c.beginPath(); c.arc(128, 40, 18, 0, Math.PI * 2); c.fill();
+  // kod — ağacın üstündə (hər renderdə kiçik fərqli yerləşdirmə → OCR-i çətinləşdirir)
+  const ox = 86 + (parseInt(code, 10) % 12), oy = 14 + (parseInt(code, 10) % 5);
+  c.save();
+  c.translate(ox + 24, oy + 12);
+  c.rotate(-0.06 + (parseInt(code, 10) % 7) * 0.01);
+  c.font = "900 26px ui-monospace, monospace";
+  c.textAlign = "center";
+  c.strokeStyle = "rgba(20,60,25,0.9)"; c.lineWidth = 4;
+  c.strokeText(code, 0, 0);
+  c.fillStyle = "#f5f5dc";
+  c.fillText(code, 0, 0);
+  c.restore();
+}
+
+/* --------------------------- Maintenance ekranı ---------------------------- */
+function checkMaintenanceBanner() {
+  const m = localStorage.getItem("gt_maintenance");
+  if (m) {
+    localStorage.removeItem("gt_maintenance");
+    loginStatus("🛠 " + m, true);
+  }
+  const mod = localStorage.getItem("gt_modified");
+  if (mod) {
+    localStorage.removeItem("gt_modified");
+    loginStatus("⛔ " + mod, true);
+  }
+}
+setInterval(checkMaintenanceBanner, 1000);

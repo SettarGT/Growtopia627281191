@@ -31,9 +31,9 @@ const (
 // Taymer əvəzinə klient (Current_Time - Plant_Timestamp) fərqinə baxaraq
 // böyümə mərhələsini ÖZÜ hesablayıb göstərir.
 type Plant struct {
-	Item       uint16    // toxum item id
-	PlantedAt  time.Time // əkilmə anı
-	HarvestAt  time.Time // hazır olacaq an = əkilmə + Grow_Time
+	Item      uint16    // toxum item id
+	PlantedAt time.Time // əkilmə anı
+	HarvestAt time.Time // hazır olacaq an = əkilmə + Grow_Time
 }
 
 // Grown — ağac tam böyüyübmü?
@@ -62,16 +62,17 @@ func (p *Plant) Progress(now time.Time) float64 {
 // world is loaded (TDD §4 Part 1: no database query happens on block edits).
 //
 // Layers:
-//   0 = foreground (qatı bloklar — collision)
-//   1 = background (divarlar — collision-a təsir etmir)
-//   2 = overlay/objects (əsas qapı kimi xüsusi obyektlər)
+//
+//	0 = foreground (qatı bloklar — collision)
+//	1 = background (divarlar — collision-a təsir etmir)
+//	2 = overlay/objects (əsas qapı kimi xüsusi obyektlər)
 type World struct {
 	Name     string
 	W, H     int
 	Layers   [][]byte // [LayerCount][W*H]
 	Revision int64
-	Plants   map[int]*Plant // tileIndex -> plant (actor-owned)
-	Locks    []*Lock        // Part 4 §1: qoyulmuş kilidlər (actor-owned)
+	Plants   map[int]*Plant    // tileIndex -> plant (actor-owned)
+	Locks    []*Lock           // Part 4 §1: qoyulmuş kilidlər (actor-owned)
 	Doors    map[int]*DoorAttr // Part 4 §6: qapı atributları (tileIndex -> attr)
 	db       *ItemDB
 
@@ -480,12 +481,14 @@ func readBlobStr(b []byte, off int) (string, int, error) {
 // compresses it with zlib.
 //
 // Layout (v4): [u16 width][u16 height][u8 layerCount=3]
-//              [layer0 (fg) w*h][layer1 (bg) w*h][layer2 (overlay) w*h]
-//              [u16 plantCount] x {[u16 tx][u16 ty][u16 item]
-//                                  [u32 plantedAtSec][u32 harvestAtSec]}
-//              [u16 lockCount] x {[u16 tx][u16 ty][u16 item][i64 ownerID]
-//                                 [str ownerName][u8 n][n × str access]}
-//              [u16 doorCount] x {[u16 tx][u16 ty][str target][str id][str pass]}
+//
+//	[layer0 (fg) w*h][layer1 (bg) w*h][layer2 (overlay) w*h]
+//	[u16 plantCount] x {[u16 tx][u16 ty][u16 item]
+//	                    [u32 plantedAtSec][u32 harvestAtSec]}
+//	[u16 lockCount] x {[u16 tx][u16 ty][u16 item][i64 ownerID]
+//	                   [str ownerName][u8 n][n × str access]}
+//	[u16 doorCount] x {[u16 tx][u16 ty][str target][str id][str pass]}
+//
 // v3 = plants-only, v2 = layers-only, v1 = tək layer — hamısı DecodeBlob
 // tərəfindən avtomatik miqrasiya olunur.
 // Bu, həm S2CWorldData paketi, həm bazadakı worlds.data hüceyrəsidir.
@@ -639,9 +642,9 @@ func DecodeBlob(name string, blob []byte, db *ItemDB) (*World, error) {
 					harvest := int64(binary.LittleEndian.Uint32(rec[10:14]))
 					if world.InBounds(x, y) && db.IsSeed(item) {
 						world.Plants[y*w+x] = &Plant{
-							Item:       item,
-							PlantedAt:  time.Unix(planted, 0),
-							HarvestAt:  time.Unix(harvest, 0),
+							Item:      item,
+							PlantedAt: time.Unix(planted, 0),
+							HarvestAt: time.Unix(harvest, 0),
 						}
 					}
 				}

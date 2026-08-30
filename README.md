@@ -1,4 +1,4 @@
-# GT CORE — Server-Authoritative MMO (PART 1-4)
+# GT CORE — Server-Authoritative MMO (PART 1-5)
 
 Bu layihə **Texniki İş Tapşırığı**nin aşağıdakı hissələrinin həllidir:
 
@@ -6,6 +6,7 @@ Bu layihə **Texniki İş Tapşırığı**nin aşağıdakı hissələrinin həll
 * **Part 2** — blok dünyası: qatlaşmış grid, qırma/drop/inventar, hazard
 * **Part 3** — əkmə/calaq/harvest, slotlu atomik inventar, xarici item DB
 * **Part 4** — kilidlər, atomik ticarət, mağaza/compress, chat, qapılar
+* **Part 5** — anti-bot (captcha), RBAC, audit log, hot-reload, maintenance
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -18,6 +19,8 @@ Bu layihə **Texniki İş Tapşırığı**nin aşağıdakı hissələrinin həll
 │  Part 3:     toxum/calaq/harvest, 16-slot inventar, items.json   │
 │  Part 4:     kilidlər (O(1) icaze), atomik trade, store, /bc,    │
 │              qapılar + dünya keçidi — protokol v4                │
+│  Part 5:     anti-bot captcha, RBAC + audit, IP guard,           │
+│              hot-reload, maintenance — protokol v5               │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -77,6 +80,20 @@ canlı statistika göstərir — UDP yolunun işlədiyinin sübutu.
 | | HWID ban | Ban hesabı deyil, **cihazı** bağlayır — haker yeni hesab açsa da o cihazdan gire bilmir (`POST /admin/ban`) |
 | | Rate limiting | Token bucket: sessiya üzrə 90 paket/san (burst 180). 500 paket/san göndərən klient **aninda kəsilir** və logda `RATE LIMIT` görünür |
 | | Brute-force qoruması | İstifadəçi adı üzrə 5 cəhd / 20 saniyə |
+| **6. Anti-bot** | Timing analizi | ≥20 dalbadal eyni-**ms** vurğu intervalı → BOT SUSPECT → oyunçu dondurulur + vizual captcha (ağac + 3 rəqəm) |
+| | Auto-farm | 30 dəqiqə eyni xanada qırma/qoyma → dinamik captcha; 60s cavabsız → kick |
+| | Multi-boxing | Eyni IP-dən maks. 3 paralel hesab (`IP_MAX_SESSIONS`); 4-cü login rədd |
+| | IP paket seli | ACTION paketləri (INPUT/PING istisna) 30/san/IP → 1 saatlıq IP ban, həmin IP-nin bütün sessiyaları atılır |
+| | Captcha | Vizual (ağac üzərində kod), server tərəfindən yaradılır, 60s vaxt, 3 yanlış cəhdən sonra kick |
+| **7. Klient anti-cheat** | Bütövlük hash-i | Klient öz SHA-256 hash-ini göndərir; `CLIENT_HASH=auto` = göndərilən client.js-in öz hash-i. Modifikasiya → **rədd** (kod 12) |
+| | XOR memory qoruması | Gems sayı və koordinatlar yaddaşda XOR açarı ilə saxlanılır (Cheat Engine-in sadə axtarışı sürülür); HUD şifrəli nüsxədən oxuyur |
+| | Teleport yoxlaması | Server-authoritative fizika + rubberband metrikləri (koordinat paketi struktural olaraq mövcud deyil) |
+| **8. RBAC** | Rollar | Player(0) / VIP(1) / Moderator(2) / Admin(3) / Developer(4) — LoginOK-da, snapshot entity-də və chat-də daşınır; badge + ad rəngi |
+| | Əmrlər | `/ban /unban /mute /unmute /kick /tp /invisible /spawnitem /setrole /reload /maintenance` (rola görə qapılı) |
+| **9. Audit log** | Kim-nə-etdi | trade/drop/pickup/store/spawnitem/ban/mute/tp/world_switch — IP + HWID ilə; ring buffer + `GET /admin/audit` |
+| | Wealth alert | Bir itemdən ≥10000 → `SUSPICIOUS ITEM WEALTH ALERT` bütün heyətə + audit |
+| **10. Operasiya** | Hot-reload | `POST /admin/reload` — items.json canlı yenidən yüklənir (pointer swap, oyun dayanmır) |
+| | Maintenance | `POST /admin/maintenance?on=1` — save + yumşaq kick; yalnız Moderator+ daxil olur |
 
 ---
 
@@ -108,7 +125,26 @@ canlı statistika göstərir — UDP yolunun işlədiyinin sübutu.
 12. **"Uzaqdan vurma hacki"** açıq ikən uzaq bloka vurun — blok qırılır
     kimi görünür, amma server rədd edir → blok **yerinə qayıdır**
 
-Ətraflı: `docs/MILESTONE.md`, `docs/MILESTONE-PART2.md`
+### Part 5 (müdafiə zirehi)
+
+13. **Auto-clicker** saxlayın (məs. makros ilə eyni ms intervalda vurğun) →
+    ekranda **BOT YOXLAMASI** modalı açılır (ağac + 3 rəqəmli kod, geri sayım)
+14. Kodu **yanlış** yazın → xəbərdarlıq; **60 saniyə** cavab verməsəniz oyunçu
+    atılır. Düzgün cavab → dondurma qalxır
+15. **Moderator** hesabı ilə `/invisible` → adi oyunçu sizi görmür, `/find`
+    axtarışında çıxmırsınız (gizli izləmə)
+16. `/mute <ad> 10m` → oyunçu chatda yaza bilmir ( bildiriş + sistem mesajı);
+    `/unmute` ilə açılır
+17. `/ban <ad> <səbəb> 60m` → hədəf atılır, **hesab + HWID (cihaz)** banlanır.
+    Eyni kompyuterdən **yeni hesabla** girmək cəhdi → "cihaz qadağan edilib"
+18. **3-cü hesabı** eyni brauzerdən açın → login rədd ("bu IP-dən artıq 3
+    hesab qoşulub")
+19. `POST /admin/maintenance?on=1` → oyunçular zərif şəkildə çıxarılır, yeni
+    loginlər rədd; moderator daxil ola bilir; `on=0` ilə qayıdır
+20. `GET /admin/audit` (admin token ilə) → trade/drop/ban qeydləri IP+HWID ilə;
+    `POST /admin/reload` → items.json dəyişikliyi canlı tətbiq olunur
+
+Ətraflı: `docs/MILESTONE.md`, `docs/MILESTONE-PART2.md`, `docs/MILESTONE-PART5.md`
 
 ---
 
@@ -121,7 +157,7 @@ go test ./...
 * `internal/protocol` — bütün paketlərin encode/decode roundtrip + pozulmuş paketlərin rəddi
 * `internal/game` — **sürət limiti testi** (10 saniyə davamlı hərəkət → maks. 30 blok), cazibə, divar toqquşması, 3-layer blob roundtrip + v1 miqrasiya, blok reyestri
 * `internal/auth` — Argon2 hash/verify, JWT (oğurlanmış token rəddi, vaxt bitməsi), rate limiter
-* `internal/server` — **E2E**: WS + UDP login, server-authoritative hərəkət, iki klientin bir-birini görməsi, punch rollback, **place rəddləri, drop→maqnit→pickup, zədə reseti, lava hazard**, rate-limit kick, HWID ban, token reconnect, world save persistence, **Part 3 calaq/harvest milestone**, **Part 4 milestone: WL icazə zənciri, 10 WL↔500 torpaq atomik ticarət, disconnect rollback, store+compress, chat+world switch (5 canlı WS testi)**
+* `internal/server` — **E2E**: WS + UDP login, server-authoritative hərəkət, iki klientin bir-birini görməsi, punch rollback, **place rəddləri, drop→maqnit→pickup, zədə reseti, lava hazard**, rate-limit kick, HWID ban, token reconnect, world save persistence, **Part 3 calaq/harvest milestone**, **Part 4 milestone: WL icazə zənciri, 10 WL↔500 torpaq atomik ticarət, disconnect rollback, store+compress, chat+world switch (5 canlı WS testi)**, **Part 5: anti-bot interval/farm/captcha (dondurma, yanlış cavab, timeout kick), RBAC qapıları, mute/ban+HWID, görünməz izləmə, wealth alert, maintenance, IP limiti, client hash, admin HTTP (audit/reload) — 14 unit + 8 e2e testi**
 
 ---
 

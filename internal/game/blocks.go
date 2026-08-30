@@ -8,10 +8,10 @@ package game
 
 // Layer indexes inside the World tile grid.
 const (
-	LayerFG       = 0 // foreground: solid blocks the player collides with
-	LayerBG       = 1 // background: walls, never collide
-	LayerOverlay  = 2 // overlay/object: doors, signs, special objects
-	LayerCount    = 3
+	LayerFG      = 0 // foreground: solid blocks the player collides with
+	LayerBG      = 1 // background: walls, never collide
+	LayerOverlay = 2 // overlay/object: doors, signs, special objects
+	LayerCount   = 3
 )
 
 // Block ids (tile ids). Ids double as item ids (see items.go).

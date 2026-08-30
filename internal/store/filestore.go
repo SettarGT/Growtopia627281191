@@ -32,6 +32,10 @@ type FileStore struct {
 
 	presenceMu sync.Mutex
 	online     map[int64]string // userID -> world
+
+	// Part 5: audit log (JSONL faylı + son qeydlərin RAM nüsxəsi)
+	auditMu   sync.Mutex
+	auditRing []AuditEntry
 }
 
 type banRow struct {
@@ -41,12 +45,16 @@ type banRow struct {
 }
 
 type userRow struct {
-	ID           int64     `json:"id"`
-	Username     string    `json:"username"`
-	PasswordHash string    `json:"password_hash"`
-	CreatedAt    time.Time `json:"created_at"`
-	LastLoginAt  time.Time `json:"last_login_at"`
-	LastHWID     string    `json:"last_hwid"`
+	ID           int64      `json:"id"`
+	Username     string     `json:"username"`
+	PasswordHash string     `json:"password_hash"`
+	CreatedAt    time.Time  `json:"created_at"`
+	LastLoginAt  time.Time  `json:"last_login_at"`
+	LastHWID     string     `json:"last_hwid"`
+	Role         int        `json:"role,omitempty"`
+	BannedUntil  *time.Time `json:"banned_until,omitempty"`
+	BanReason    string     `json:"ban_reason,omitempty"`
+	BanBy        string     `json:"ban_by,omitempty"`
 }
 
 // NewFileStore opens (or initializes) the dev store.
@@ -81,7 +89,7 @@ func (fs *FileStore) load() error {
 			return err
 		}
 		for _, r := range rows {
-			u := User(r)
+			u := rowToUser(r)
 			fs.users[strings.ToLower(r.Username)] = u
 			fs.byID[r.ID] = u
 			if r.ID >= fs.nextID {
@@ -102,10 +110,26 @@ func (fs *FileStore) load() error {
 	return os.MkdirAll(fs.worldsDir(), 0o755)
 }
 
+func userToRow(u User) userRow {
+	return userRow{
+		ID: u.ID, Username: u.Username, PasswordHash: u.PasswordHash,
+		CreatedAt: u.CreatedAt, LastLoginAt: u.LastLoginAt, LastHWID: u.LastHWID,
+		Role: u.Role, BannedUntil: u.BannedUntil, BanReason: u.BanReason, BanBy: u.BanBy,
+	}
+}
+
+func rowToUser(r userRow) User {
+	return User{
+		ID: r.ID, Username: r.Username, PasswordHash: r.PasswordHash,
+		CreatedAt: r.CreatedAt, LastLoginAt: r.LastLoginAt, LastHWID: r.LastHWID,
+		Role: r.Role, BannedUntil: r.BannedUntil, BanReason: r.BanReason, BanBy: r.BanBy,
+	}
+}
+
 func (fs *FileStore) persistUsers() {
 	rows := make([]userRow, 0, len(fs.users))
 	for _, u := range fs.users {
-		rows = append(rows, userRow(u))
+		rows = append(rows, userToRow(u))
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
 	b, _ := json.MarshalIndent(rows, "", " ")
@@ -157,6 +181,96 @@ func (fs *FileStore) UserByID(_ context.Context, id int64) (User, error) {
 		return User{}, ErrNotFound
 	}
 	return u, nil
+}
+
+// ---- Part 5: RBAC + hesab banı ----
+
+// SetRole updates a user's RBAC role (0 Player .. 4 Developer).
+func (fs *FileStore) SetRole(_ context.Context, id int64, role int) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	for k, u := range fs.users {
+		if u.ID == id {
+			u.Role = role
+			fs.users[k] = u
+			fs.byID[id] = u
+			fs.persistUsers()
+			return nil
+		}
+	}
+	return ErrNotFound
+}
+
+// BanAccount sets an account-level ban with an expiry (zero = permanent).
+func (fs *FileStore) BanAccount(_ context.Context, id int64, until time.Time, reason, by string) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	for k, u := range fs.users {
+		if u.ID == id {
+			var untilPtr *time.Time
+			if !until.IsZero() {
+				untilPtr = &until
+			}
+			u.BannedUntil, u.BanReason, u.BanBy = untilPtr, reason, by
+			fs.users[k] = u
+			fs.byID[id] = u
+			fs.persistUsers()
+			return nil
+		}
+	}
+	return ErrNotFound
+}
+
+// UnbanAccount clears the account-level ban.
+func (fs *FileStore) UnbanAccount(_ context.Context, id int64) error {
+	return fs.BanAccount(context.Background(), id, time.Time{}, "", "")
+}
+
+// ---- Part 5: audit log ----
+
+func (fs *FileStore) auditPath() string { return filepath.Join(fs.dir, "audit.jsonl") }
+
+// WriteAudit appends one entry to the JSONL audit log and the RAM ring.
+func (fs *FileStore) WriteAudit(_ context.Context, e AuditEntry) error {
+	if e.TS.IsZero() {
+		e.TS = time.Now()
+	}
+	b, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	fs.auditMu.Lock()
+	defer fs.auditMu.Unlock()
+	f, err := os.OpenFile(fs.auditPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		return err
+	}
+	fs.auditRing = append(fs.auditRing, e)
+	if len(fs.auditRing) > 500 {
+		fs.auditRing = fs.auditRing[len(fs.auditRing)-500:]
+	}
+	return nil
+}
+
+// RecentAudit returns the newest n entries (RAM ring).
+func (fs *FileStore) RecentAudit(_ context.Context, limit int) ([]AuditEntry, error) {
+	fs.auditMu.Lock()
+	defer fs.auditMu.Unlock()
+	n := len(fs.auditRing)
+	if limit > 0 && limit < n {
+		n = limit
+	}
+	out := make([]AuditEntry, n)
+	copy(out, fs.auditRing[len(fs.auditRing)-n:])
+	// ən yeni əvvəldə
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
 }
 
 func (fs *FileStore) TouchLogin(_ context.Context, id int64, hwid string, at time.Time) error {

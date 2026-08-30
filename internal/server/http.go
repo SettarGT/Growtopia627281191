@@ -1,6 +1,8 @@
 package server
 
 import (
+	"strconv"
+
 	"context"
 	"encoding/json"
 	"io"
@@ -50,6 +52,10 @@ func (s *Server) buildMux() *http.ServeMux {
 	})
 
 	// admin endpoints (no CORS for browsers, token-protected)
+	// Part 5: hot-reload, maintenance, audit konsolu
+	mux.HandleFunc("/admin/reload", s.adminOnly(s.handleAdminReload))
+	mux.HandleFunc("/admin/maintenance", s.adminOnly(s.handleAdminMaintenance))
+	mux.HandleFunc("/admin/audit", s.adminGET(s.handleAdminAudit))
 	mux.HandleFunc("/admin/ban", s.adminOnly(s.handleAdminBan))
 	mux.HandleFunc("/admin/unban", s.adminOnly(s.handleAdminUnban))
 	mux.HandleFunc("/admin/kick", s.adminOnly(s.handleAdminKick))
@@ -116,6 +122,14 @@ func (s *Server) handleStatusJSON(w http.ResponseWriter, _ *http.Request) {
 	dropsSpawned, dropsPicked, placesOK, placesRej, punchesRej := s.games.DropStats()
 	planted, spliced, harvested := s.games.PlantStats()
 	lp, lb, td, tf, ch, bc, ws := s.games.Part4Stats()
+	capt, bots, wealth, mutes, ipb := s.games.Part5Stats()
+	auditViews := make([]auditView, 0, 20)
+	for _, e := range s.games.RecentAudit(20) {
+		auditViews = append(auditViews, auditView{
+			TS: e.TS.Format("15:04:05"), Event: e.Event, Actor: e.Actor, Target: e.Target,
+			ItemID: e.ItemID, Count: e.Count, IP: e.IP, HWID: e.HWID, Details: e.Details,
+		})
+	}
 
 	resp := StatusJSON{
 		Uptime:         time.Since(s.startAt).Round(time.Second).String(),
@@ -151,6 +165,13 @@ func (s *Server) handleStatusJSON(w http.ResponseWriter, _ *http.Request) {
 			LocksPlaced: lp, LocksBroken: lb, TradesDone: td, TradesFailed: tf,
 			Chats: ch, Broadcasts: bc, WorldSwitches: ws,
 		},
+		Part5: part5Info{
+			Maintenance: s.games.Maintenance(), Captchas: capt, BotSuspects: bots,
+			WealthAlerts: wealth, Mutes: mutes, IPBansTotal: ipb,
+			IPBansActive: s.ipguard.ActiveBans(),
+			ClientHash:   map[bool]string{true: "on", false: "off"}[s.clientSHA != ""],
+			RecentAudit:  auditViews,
+		},
 		SessionList: views,
 		RecentLogs:  s.ring.Lines(80),
 		Runtime: runtimeInfo{
@@ -171,9 +192,52 @@ func maskHWID(h string) string {
 	return h[:4] + "…" + h[len(h)-4:]
 }
 
+// adminGET — GET icazəli admin route-ları (audit konsolu kimi).
+func (s *Server) adminGET(next func(w http.ResponseWriter, r *http.Request)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token := r.Header.Get("X-Admin-Token")
+		if token == "" {
+			token = r.URL.Query().Get("token")
+		}
+		if token != s.cfg.AdminToken {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "yalnış admin token"})
+			return
+		}
+		next(w, r)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Admin API
 // ---------------------------------------------------------------------------
+
+// handleAdminReload — POST /admin/reload: item DB-ni diskdən yenidən yükləyir
+// (TDD Part 5 §5 — serveri söndürmədən).
+func (s *Server) handleAdminReload(w http.ResponseWriter, r *http.Request) {
+	if err := s.games.ReloadItems(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "err": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "items": s.games.ItemDB().Count()})
+}
+
+// handleAdminMaintenance — POST /admin/maintenance?on=1 : texniki fasilə.
+func (s *Server) handleAdminMaintenance(w http.ResponseWriter, r *http.Request) {
+	on := r.URL.Query().Get("on") == "1" || r.URL.Query().Get("on") == "true"
+	s.games.SetMaintenance(on)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "maintenance": s.games.Maintenance()})
+}
+
+// handleAdminAudit — GET /admin/audit: son audit qeydləri (admin konsolu).
+func (s *Server) handleAdminAudit(w http.ResponseWriter, r *http.Request) {
+	limit := 100
+	if l := r.URL.Query().Get("limit"); l != "" {
+		if n, err := strconv.Atoi(l); err == nil && n > 0 && n <= 500 {
+			limit = n
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": s.games.RecentAudit(limit)})
+}
 
 func (s *Server) adminOnly(next func(w http.ResponseWriter, r *http.Request)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

@@ -18,20 +18,29 @@ import (
 
 // fakeSess — test sessiyası: göndərilən paketləri yadda saxlayır.
 type fakeSess struct {
-	id   uint32
-	uid  int64
-	name string
-	room *Room
-	out  [][]byte
+	id       uint32
+	uid      int64
+	name     string
+	room     *Room
+	out      [][]byte
+	role     byte // Part 5: RBAC testləri üçün
+	hwid     string
+	kickCode byte // Part 5: Kick qeydi
+	kickMsg  string
+	kicked   bool
 }
 
-func (f *fakeSess) ID() uint32         { return f.id }
-func (f *fakeSess) UserID() int64      { return f.uid }
-func (f *fakeSess) Username() string   { return f.name }
-func (f *fakeSess) Token() string      { return "tok" }
-func (f *fakeSess) Kind() string       { return "ws" }
-func (f *fakeSess) SetRoom(r *Room)    { f.room = r }
-func (f *fakeSess) Kick(byte, string)  {}
+func (f *fakeSess) ID() uint32       { return f.id }
+func (f *fakeSess) UserID() int64    { return f.uid }
+func (f *fakeSess) Username() string { return f.name }
+func (f *fakeSess) Token() string    { return "tok" }
+func (f *fakeSess) Kind() string     { return "ws" }
+func (f *fakeSess) Role() byte       { return f.role }
+func (f *fakeSess) HWID() string     { return f.hwid }
+func (f *fakeSess) SetRoom(r *Room)  { f.room = r }
+func (f *fakeSess) Kick(code byte, msg string) {
+	f.kickCode, f.kickMsg, f.kicked = code, msg, true
+}
 func (f *fakeSess) Send(b []byte) bool { f.out = append(f.out, append([]byte(nil), b...)); return true }
 
 func (f *fakeSess) clear() { f.out = nil }

@@ -15,11 +15,15 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,14 +36,15 @@ import (
 	"github.com/settargt/gtcore/internal/protocol"
 	"github.com/settargt/gtcore/internal/ratelimit"
 	"github.com/settargt/gtcore/internal/store"
+	"github.com/settargt/gtcore/webapp"
 )
 
 // Server is the gameserver node.
 type Server struct {
-	cfg    *config.Config
-	log    *slog.Logger
-	ring   *LogRing
-	now    func() time.Time
+	cfg  *config.Config
+	log  *slog.Logger
+	ring *LogRing
+	now  func() time.Time
 
 	users    store.Users
 	bans     store.HWIDBans
@@ -53,19 +58,23 @@ type Server struct {
 
 	nextSess atomic.Uint32
 
-	mu       sync.RWMutex
-	sessions map[uint32]*Session
+	mu        sync.RWMutex
+	sessions  map[uint32]*Session
 	udpByAddr map[string]*Session
 
 	udpConn *net.UDPConn
 	httpSrv *http.Server
+
+	// --- Part 5 ---
+	ipguard   *IPGuard // multi-boxing limiti + IP paket seli banı
+	clientSHA string   // gözlənilən klient SHA-256 (CLIENT_HASH="auto" → client.js)
 
 	tcpPort atomic.Int32
 	udpPort atomic.Int32
 
 	stats stats
 
-	startAt time.Time
+	startAt  time.Time
 	upgrader websocket.Upgrader
 }
 
@@ -75,18 +84,18 @@ func New(cfg *config.Config, log *slog.Logger, ring *LogRing,
 	invs store.Inventory) *Server {
 
 	s := &Server{
-		cfg:      cfg,
-		log:      log,
-		ring:     ring,
-		now:      time.Now,
-		users:    users,
-		bans:     bans,
-		worlds:   worlds,
-		presence: presence,
-		invs:     invs,
-		sessions: map[uint32]*Session{},
+		cfg:       cfg,
+		log:       log,
+		ring:      ring,
+		now:       time.Now,
+		users:     users,
+		bans:      bans,
+		worlds:    worlds,
+		presence:  presence,
+		invs:      invs,
+		sessions:  map[uint32]*Session{},
 		udpByAddr: map[string]*Session{},
-		startAt:  time.Now(),
+		startAt:   time.Now(),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -99,6 +108,19 @@ func New(cfg *config.Config, log *slog.Logger, ring *LogRing,
 	}
 	if l, ok := users.(store.HWIDLookup); ok {
 		s.hwidOf = l
+	}
+	// Part 5: IP qoruması (multi-boxing + paket seli → 1 saatlıq IP ban)
+	s.ipguard = NewIPGuard(cfg.IPMaxSessions, cfg.IPActionPPS, cfg.IPBanDuration)
+	s.ipguard.OnBan(func(ip string, sessCount int) {
+		s.log.Warn("IP BANNED (packet flood)", "ip", ip,
+			"sessions", sessCount, "duration", cfg.IPBanDuration)
+		s.kickAllFromIP(ip, "IP səviyyəsində bloklandı: paket limiti aşdı")
+	})
+	// Part 5: klient bütövlük hash-i ("auto" = göndərilən client.js-in öz hash-i)
+	if cfg.ClientHash == "auto" {
+		s.clientSHA = hashStaticFile("client.js")
+	} else {
+		s.clientSHA = cfg.ClientHash
 	}
 	signer := auth.NewJWTSigner(cfg.JWTSecret, cfg.JWTTTL)
 	s.auth = auth.NewManager(users, bans, signer, log, cfg.MaxLoginWorkers, auth.Params{
@@ -113,7 +135,42 @@ func New(cfg *config.Config, log *slog.Logger, ring *LogRing,
 		UnloadAfter:   cfg.UnloadAfter,
 		ItemsFile:     cfg.ItemsFile,
 	})
+	// Part 5: oyun nüvəsinə admin əmrlər + audit üçün store-ları ver
+	var auditWr store.AuditWriter
+	if aw, ok := users.(store.AuditWriter); ok {
+		auditWr = aw
+	}
+	s.games.SetAdminDeps(users, bans, auditWr)
 	return s
+}
+
+// kickAllFromIP — IP ban baş verəndə həmin IP-nin bütün sessiyalarını atır.
+func (s *Server) kickAllFromIP(ip, reason string) {
+	s.mu.RLock()
+	victims := make([]*Session, 0, 4)
+	for _, sess := range s.sessions {
+		if sess.authed.Load() && IPOf(sess.addr) == ip {
+			victims = append(victims, sess)
+		}
+	}
+	s.mu.RUnlock()
+	for _, sess := range victims {
+		s.kickSession(sess, protocol.FailRateLimit, reason)
+	}
+}
+
+// hashStaticFile — embedded static faylın SHA-256 (CLIENT_HASH="auto").
+func hashStaticFile(name string) string {
+	f, err := webapp.Static().Open(name)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Start begins listening on TCP (HTTP+WS) and UDP (game protocol).
@@ -238,6 +295,15 @@ func (s *Server) handlePacket(sess *Session, data []byte) {
 		}
 		go s.doWSLogin(sess, data)
 		return
+	}
+
+	// Part 5 (TDD §1): ACTION paketləri (punch/place/chat/trade/...) IP
+	// səviyyəsində də sayılır — 30/s limiti pozan IP 1 saatlıq bloklanır.
+	// INPUT (30Hz sim) və PING heartbeat-ləri sayılmır.
+	if data[0] != protocol.C2SInput && data[0] != protocol.C2SPing {
+		if !s.ipguard.AllowAction(IPOf(sess.addr)) {
+			return // ban hook onsuz da bu IP-nin sessiyalarını atır
+		}
 	}
 
 	// per-session token bucket: a flood of packets drains it and the
@@ -453,9 +519,46 @@ func (s *Server) handlePacket(sess *Session, data []byte) {
 		s.log.Info("client logged out", "user", sess.username)
 		sess.Close()
 
+	case protocol.C2SClientHash:
+		p, err := protocol.DecodeClientHash(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		// Part 5 (TDD §2): modifikasiya olunmuş klient → dərhal rədd
+		if s.clientSHA != "" {
+			got := strings.ToLower(strings.TrimSpace(p.Hash))
+			want := strings.ToLower(s.clientSHA)
+			if got != want {
+				s.log.Warn("CLIENT HASH MISMATCH — modifikasiya olunmuş klient",
+					"user", sess.username, "ip", IPOf(sess.addr),
+					"expected", hashShort(want), "got", hashShort(got))
+				s.kickSession(sess, protocol.FailClientModified,
+					"klient modifikasiya olunub — orijinal klientlə qoşulun")
+				return
+			}
+			s.log.Info("client hash verified", "user", sess.username)
+		}
+
+	case protocol.C2SCaptchaAnswer:
+		p, err := protocol.DecodeCaptchaAnswer(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		s.games.PushCaptchaAnswer(sess.Room(), sess, *p)
+
 	default:
 		s.kickSession(sess, protocol.FailProtocol, fmt.Sprintf("naməlum paket 0x%02x", data[0]))
 	}
+}
+
+// hashShort — log üçün qısa hash prefiksi.
+func hashShort(h string) string {
+	if len(h) > 12 {
+		return h[:12] + "…"
+	}
+	return h
 }
 
 // doWSLogin authenticates a WebSocket session asynchronously (Argon2 is
@@ -497,9 +600,28 @@ func (s *Server) authenticate(pkt *protocol.Login) (*auth.Result, byte, string) 
 // registerSession marks a session authenticated, records presence and
 // joins the world actor.
 func (s *Server) registerSession(sess *Session, res *auth.Result, pkt *protocol.Login) {
+	// Part 5 (TDD §5): texniki fasilə — yalnız Moderator+ daxil olur
+	if s.games.Maintenance() && res.User.Role < int(protocol.RoleModerator) {
+		s.stats.loginsFail.Add(1)
+		sess.Send(protocol.LoginFail{Code: protocol.FailMaintenance,
+			Msg: "texniki fasilə rejimi — tezliklə qayıdın"}.Encode())
+		time.AfterFunc(250*time.Millisecond, sess.Close)
+		return
+	}
+	// Part 5 (TDD §1): eyni IP-dən maksimum N hesab (multi-boxing limiti)
+	ip := IPOf(sess.addr)
+	if !s.ipguard.Join(ip) {
+		s.stats.loginsFail.Add(1)
+		s.log.Warn("IP limiti: login rədd edildi", "ip", ip, "user", res.User.Username)
+		sess.Send(protocol.LoginFail{Code: protocol.FailIPLimit,
+			Msg: "bu IP ünvanından artıq 3 hesab qoşulub"}.Encode())
+		time.AfterFunc(250*time.Millisecond, sess.Close)
+		return
+	}
 	s.mu.Lock()
 	if len(s.sessions) >= s.cfg.MaxSessions {
 		s.mu.Unlock()
+		s.ipguard.Leave(ip)
 		s.stats.loginsFail.Add(1)
 		sess.Send(protocol.LoginFail{Code: protocol.FailServerFull, Msg: "server doludur"}.Encode())
 		time.AfterFunc(250*time.Millisecond, sess.Close)
@@ -508,6 +630,7 @@ func (s *Server) registerSession(sess *Session, res *auth.Result, pkt *protocol.
 	sess.userID = res.User.ID
 	sess.username = res.User.Username
 	sess.hwid = pkt.HWID
+	sess.role = byte(res.User.Role) // Part 5: RBAC
 	sess.token = res.Token
 	sess.authed.Store(true)
 	sess.bucket = ratelimit.New(s.cfg.RateLimitBurst, s.cfg.RateLimitRate)
@@ -548,12 +671,12 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess := &Session{
-		id:    s.nextSess.Add(1),
-		kind:  "ws",
-		addr:  conn.RemoteAddr().String(),
-		out:   make(chan []byte, 256),
-		done:  make(chan struct{}),
-		srv:   s,
+		id:   s.nextSess.Add(1),
+		kind: "ws",
+		addr: conn.RemoteAddr().String(),
+		out:  make(chan []byte, 256),
+		done: make(chan struct{}),
+		srv:  s,
 	}
 	sess.Touch()
 
@@ -711,12 +834,12 @@ func (s *Server) doUDPLogin(data []byte, addr *net.UDPAddr) {
 		return
 	}
 	sess := &Session{
-		id:      s.nextSess.Add(1),
-		kind:    "udp",
-		addr:    addr.String(),
-		out:     make(chan []byte, 256),
-		done:    make(chan struct{}),
-		srv:     s,
+		id:   s.nextSess.Add(1),
+		kind: "udp",
+		addr: addr.String(),
+		out:  make(chan []byte, 256),
+		done: make(chan struct{}),
+		srv:  s,
 	}
 	sess.userID = res.User.ID
 	sess.username = res.User.Username
@@ -779,6 +902,7 @@ func (s *Server) removeSession(sess *Session) {
 
 	s.games.Leave(sess.Room(), sess)
 	if sess.authed.Load() {
+		s.ipguard.Leave(IPOf(sess.addr))
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		if err := s.presence.SetOffline(ctx, sess.userID); err != nil {
 			s.log.Warn("presence clear failed", "err", err)

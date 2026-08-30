@@ -2,6 +2,7 @@ package game
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math"
 	"math/rand"
@@ -26,6 +27,10 @@ type SessionRef interface {
 	Send(b []byte) bool // non-blocking enqueue to the outbound queue
 	Kick(code byte, msg string)
 	Kind() string // "ws" or "udp"
+	// Part 5 (TDD §3): RBAC rolu və cihaz kimliyi — admin əmrləri,
+	// audit log və ban üçün oyun nüvəsinin bilməsi lazımdır.
+	Role() byte
+	HWID() string
 	// SetRoom — dünya keçidində sessiyanın room göstəricisini yenidən
 	// bağlayır (TDD Part 4 §6): yeni paketlər yeni otağa yönlənir.
 	SetRoom(r *Room)
@@ -101,6 +106,40 @@ type Manager struct {
 	// presence — bütün onlayn oyunçular (userID → ad+dünya); /find üçün
 	presenceMu sync.Mutex
 	presence   map[int64]presenceEnt
+
+	// --- Part 5 (TDD §1-§5): anti-bot, RBAC, audit, maintenance ---
+	users   store.Users       // admin əmrləri üçün (nil ola bilər)
+	bans    store.HWIDBans    // /ban: cihaz banı (nil ola bilər)
+	auditWr store.AuditWriter // audit log sink (nil = yalnız RAM ring)
+	antibot AntiBotConfig
+	mutedMu sync.Mutex
+	muted   map[int64]time.Time // userID → mute bitmə vaxtı
+	maint   atomic.Bool         // texniki fasilə rejimi
+
+	captchasIssued atomic.Int64
+	botSuspects    atomic.Int64
+	wealthAlerts   atomic.Int64
+	mutesIssued    atomic.Int64
+	ipBans         atomic.Int64 // server layı bildirir (IPGuard)
+
+	auditMu   sync.Mutex
+	auditRing []store.AuditEntry
+
+	// sessIdx — bütün onlayn sessiyaların thread-safe reyestri
+	// (admin əmrləri başqa otaqlardan çağırılır; Room daxili vəziyyətə
+	// yalnız öz aktyoru toxuna bilər — buna görə ayrıca mutexlu index).
+	sessMu  sync.Mutex
+	sessIdx map[uint32]*sessInfo
+}
+
+// sessInfo — onlayn sessiyanın surəti (cross-room oxunuş üçün).
+type sessInfo struct {
+	Ref       SessionRef
+	UserID    int64
+	Name      string
+	World     string
+	Role      byte
+	Invisible bool
 }
 
 // presenceEnt — onlayn oyunçunun qeydi (/find komandası).
@@ -135,7 +174,10 @@ func NewManager(st store.Worlds, inv store.Inventory, log *slog.Logger, opts Opt
 	return &Manager{opts: opts, store: st, inv: inv, db: db, log: log,
 		rng:      rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(os.Getpid()))),
 		rooms:    map[string]*Room{},
-		presence: map[int64]presenceEnt{}}
+		presence: map[int64]presenceEnt{},
+		muted:    map[int64]time.Time{},
+		antibot:  DefaultAntiBotConfig(),
+		sessIdx:  map[uint32]*sessInfo{}}
 }
 
 // ItemDB returns the loaded item database (for /items.json serving).
@@ -150,6 +192,40 @@ func (m *Manager) PlantStats() (planted, spliced, harvested int64) {
 func (m *Manager) Part4Stats() (locksPlaced, locksBroken, tradesDone, tradesFailed, chats, broadcasts, worldSwitches int64) {
 	return m.locksPlaced.Load(), m.locksBroken.Load(), m.tradesDone.Load(),
 		m.tradesFailed.Load(), m.chatsSeen.Load(), m.broadcasts.Load(), m.worldSwitches.Load()
+}
+
+// ErrMaintenance — texniki fasilə rejimi aktivdir.
+var ErrMaintenance = errors.New("texniki fasilə rejimi aktivdir")
+
+// sessRegister / sessUnregister / sessUpdate — cross-room sessiya reyestri.
+func (m *Manager) sessRegister(info *sessInfo) {
+	m.sessMu.Lock()
+	m.sessIdx[info.Ref.ID()] = info
+	m.sessMu.Unlock()
+}
+
+func (m *Manager) sessUnregister(id uint32) {
+	m.sessMu.Lock()
+	delete(m.sessIdx, id)
+	m.sessMu.Unlock()
+}
+
+// sessUpdateWorld — dünya keçidində reyestri yeniləyir.
+func (m *Manager) sessUpdateWorld(id uint32, world string) {
+	m.sessMu.Lock()
+	if info, ok := m.sessIdx[id]; ok {
+		info.World = world
+	}
+	m.sessMu.Unlock()
+}
+
+// sessSetInvisible — /invisible rejistrə də düşür (/find gizlətsin deyə).
+func (m *Manager) sessSetInvisible(id uint32, on bool) {
+	m.sessMu.Lock()
+	if info, ok := m.sessIdx[id]; ok {
+		info.Invisible = on
+	}
+	m.sessMu.Unlock()
 }
 
 // RoomInfo is a point-in-time copy of room status for observability.
@@ -193,6 +269,10 @@ func (m *Manager) DropStats() (int64, int64, int64, int64, int64) {
 
 // Join loads (or creates) a world and enqueues a join for the session.
 func (m *Manager) Join(worldName string, sess SessionRef) (*Room, error) {
+	// Part 5 (TDD §5): texniki fasilə rejimində yalnız Moderator+ daxil ola bilər.
+	if m.maint.Load() && sess.Role() < protocol.RoleModerator {
+		return nil, ErrMaintenance
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		m.mu.Lock()
 		room := m.rooms[worldName]
@@ -447,6 +527,11 @@ const (
 	evStoreBuy
 	evCompress
 	evBroadcast
+	// --- Part 5 (TDD §1, §4) ---
+	evCaptchaAnswer
+	evStaffAlert
+	evMaintenance
+	evSetRole
 )
 
 type event struct {
@@ -459,6 +544,7 @@ type event struct {
 	p4       any    // Part 4 paketi (typed protocol struct)
 	spawnAt  string // evJoin üçün: hədəf qapı id (dünya keçidində)
 	raw      []byte // evBroadcast üçün: hazır paket
+	role     byte   // Part 5: evSetRole üçün yeni rol
 }
 
 type playerEnt struct {
@@ -478,6 +564,19 @@ type playerEnt struct {
 
 	lastHazard time.Time
 	joinedAt   time.Time
+
+	// --- Part 5 (TDD §1, §3): anti-bot izi + RBAC ---
+	role           byte
+	invisible      bool      // moderator gizli izləmə rejimi
+	frozenUntil    time.Time // bot-suspect: captcha bitənədək input dondurulur
+	captchaCode    string
+	captchaExpires time.Time
+	lastPunchAt    time.Time // interval analiz (auto-clicker)
+	lastPunchDelta int64     // ms dəqiqliyində interval (TDD: "eyni ms interval")
+	sameDeltaCount int
+	farmTx, farmTy int // auto-farm izləmə: eyni xanada dalbadal əməliyyat
+	farmSince      time.Time
+	wealthAlerted  map[uint16]bool // hər item üçün təkrar xəbərdarlıq almmasın
 }
 
 type dropEnt struct {
@@ -710,6 +809,28 @@ func (r *Room) handle(ev event) bool {
 			s.Send(ev.raw)
 		}
 		return false
+	// --- Part 5 ---
+	case evCaptchaAnswer:
+		if p, ok := ev.p4.(protocol.CaptchaAnswer); ok {
+			r.captchaAnswer(ev.sess, p)
+		}
+		return false
+	case evStaffAlert:
+		// yalnız Moderator+ rollarına görünən sistem mesajı
+		for id, s := range r.sessions {
+			if pl := r.players[id]; pl != nil && pl.role >= protocol.RoleModerator {
+				s.Send(ev.raw)
+			}
+		}
+		return false
+	case evMaintenance:
+		r.maintenanceKick()
+		return false
+	case evSetRole:
+		if pl := r.players[ev.sess.ID()]; pl != nil {
+			pl.role = ev.role
+		}
+		return false
 	case evFlush:
 		r.forceSave()
 		return false
@@ -759,10 +880,15 @@ func (r *Room) joinAt(sess SessionRef, spawnDoorID string) {
 		userID:   sess.UserID(),
 		state:    PlayerState{X: spawnX, Y: spawnY, FacingRight: true},
 		joinedAt: time.Now(),
+		role:     sess.Role(), // Part 5: RBAC (badge, /spawnitem və s.)
 	}
 	r.sessions[id] = sess
 	r.players[id] = pl
 	r.emptySince = time.Time{}
+
+	// Part 5: cross-room reyestr (admin əmrləri, /find)
+	r.mgr.sessRegister(&sessInfo{Ref: sess, UserID: pl.userID, Name: pl.name,
+		World: r.name, Role: pl.role})
 
 	r.statPlayers.Store(int32(len(r.players)))
 	r.statRev.Store(r.world.Revision)
@@ -779,6 +905,7 @@ func (r *Room) joinAt(sess SessionRef, spawnDoorID string) {
 		WorldH:        uint16(r.world.H),
 		SimRate:       uint16(r.mgr.opts.SimRate),
 		SnapshotEvery: uint16(r.mgr.opts.SnapshotEvery),
+		Role:          pl.role, // Part 5
 	}
 	sess.Send(ok.Encode())
 	if wd, err := r.world.WorldDataPacket(); err == nil {
@@ -849,6 +976,7 @@ func (r *Room) remove(id uint32) {
 		r.saveInventory(pl, id)
 		delete(r.players, id)
 		r.mgr.presenceDel(pl.userID)
+		r.mgr.sessUnregister(id)
 		r.log.Info("player left", "user", pl.name, "entity", id, "players", len(r.players))
 	}
 	r.statPlayers.Store(int32(len(r.players)))
@@ -867,6 +995,7 @@ func (r *Room) detach(id uint32) {
 		r.clearInvitesFor(id)
 		delete(r.players, id)
 		r.mgr.presenceDel(pl.userID)
+		r.mgr.sessUnregister(id)
 	}
 	r.statPlayers.Store(int32(len(r.players)))
 	if len(r.sessions) == 0 {
@@ -881,6 +1010,22 @@ func (r *Room) detach(id uint32) {
 func (r *Room) simulate() {
 	now := time.Now()
 	for id, pl := range r.players {
+		// --- Part 5: captcha vaxtı bitibsə → bot şübhəsi ilə atılır ---
+		if pl.captchaExpires.After(time.Time{}) && now.After(pl.captchaExpires) {
+			pl.captchaExpires = time.Time{} // təkrar atılmasın
+			if s, ok := r.sessions[id]; ok {
+				r.captchaTimeout(s, pl)
+			} else {
+				r.mgr.audit(store.AuditEntry{Event: "captcha_timeout", Actor: pl.name,
+					Details: "sessiya artıq yoxdur"})
+			}
+		}
+		// --- Part 5: dondurulmuş (bot-suspect) oyunçunun inputu sıfırlanır ---
+		frozen := pl.frozenUntil.After(now)
+		if frozen {
+			pl.queue = pl.queue[:0]
+			pl.lastMask = 0
+		}
 		consumed := 0
 		for len(pl.queue) > 0 {
 			// normally one input per tick; catch up to 4 when backlogged
@@ -1128,6 +1273,8 @@ func (r *Room) pickup(playerID, dropID uint32, d *dropEnt) {
 	sess := r.sessions[playerID]
 	if sess != nil {
 		r.sendInventory(sess, pl)
+		// Part 5 (TDD §4): "kim nə götürdü" audit qeydi
+		r.auditFor(sess, "pickup", "", int(d.item), int(added), "")
 	}
 	r.log.Debug("item picked up", "user", pl.name, "item", r.mgr.db.ItemName(d.item),
 		"count", added, "drop", dropID)
@@ -1171,6 +1318,8 @@ func (r *Room) punch(sess SessionRef, p protocol.Punch) {
 		return
 	}
 	now := time.Now()
+	// Part 5 (TDD §1): interval + auto-farm analizi cooldown-dan asılı olmayaraq
+	r.antibotOnPunch(sess, pl, int(p.TileX), int(p.TileY), now)
 	if now.Sub(pl.lastPunch) < PunchCooldownNs {
 		return
 	}
@@ -1518,6 +1667,8 @@ func (r *Room) place(sess SessionRef, p protocol.Place) {
 		return
 	}
 	now := time.Now()
+	// Part 5 (TDD §1): auto-farm izi (place-lər də sayılır)
+	r.antibotOnPlace(sess, pl, int(p.TileX), int(p.TileY), now)
 	if now.Sub(pl.lastPlace) < PunchCooldownNs {
 		return
 	}
@@ -1672,6 +1823,8 @@ func (r *Room) dropItem(sess SessionRef, d protocol.DropItem) {
 	}
 	r.spawnDrop(d.ItemID, toss, pl.state.X+facing*14, pl.state.Y-6)
 	r.sendInventory(sess, pl)
+	// Part 5 (TDD §4): "kim yerə nə atdı" audit qeydi
+	r.auditFor(sess, "drop", "", int(d.ItemID), int(toss), "")
 }
 
 // ---------------------------------------------------------------- snapshots
@@ -1700,6 +1853,7 @@ func (r *Room) sendSnapshots() {
 			X:     int16(math.Round(pl.state.X)),
 			Y:     int16(math.Round(pl.state.Y)),
 			State: st,
+			Extra: pl.role, // Part 5: oyunçu entity-sində RBAC rolu (badge renderi)
 		})
 	}
 	for id, d := range r.drops {
@@ -1728,10 +1882,20 @@ func (r *Room) sendSnapshots() {
 			Entities:     ents[:0],
 		}
 		// interest management: only nearby entities, nearest 60 max
+		viewerRole := byte(0)
+		if pl != nil {
+			viewerRole = pl.role
+		}
 		for i := range ents {
 			e := &ents[i]
 			if e.ID == id && e.State&protocol.StateDrop == 0 {
 				continue // skip self (but drops with own id-range still pass)
+			}
+			// Part 5: görünməz moderator adi oyunçular üçün yoxdur
+			if e.State&protocol.StateDrop == 0 && viewerRole < protocol.RoleModerator {
+				if other, ok := r.players[e.ID]; ok && other.invisible {
+					continue
+				}
 			}
 			dx := float64(e.X) - pl.state.X
 			dy := float64(e.Y) - pl.state.Y

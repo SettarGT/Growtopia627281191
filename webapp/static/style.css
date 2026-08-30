@@ -364,3 +364,11 @@ input:focus { border-color: var(--accent); }
 .btn.tiny { padding: 3px 8px; font-size: 11px; }
 .btn.danger { background: #5a1a24; border-color: #8a2a3a; color: #ffb0b0; }
 .btn.danger:hover { background: #7a2030; }
+
+/* ==========================================================================
+   PART 5: captcha, badge, maintenance UI
+   ========================================================================== */
+.cap-tree { display: flex; justify-content: center; margin: 10px 0; }
+.cap-tree canvas { border-radius: 10px; border: 1px solid #3a4a5a; }
+.cap-reason { color: #ffb070; font-size: 12px; text-align: center; }
+.chat-line b { font-weight: 700; }

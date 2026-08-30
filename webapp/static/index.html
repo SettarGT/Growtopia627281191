@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GT Core — Part 4 Test Mühiti</title>
+<title>GT Core — Part 5 Test Mühiti</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -14,8 +14,8 @@
     <div class="brand">
       <div class="brand-mark"></div>
       <div>
-        <h1>GT CORE <span class="ver">PART 4</span></h1>
-        <p>Kilidlər · atomik ticarət · mağaza · chat · qapılar — hamısı server-tərəfli</p>
+        <h1>GT CORE <span class="ver">PART 5</span></h1>
+        <p>Anti-bot · captcha · RBAC · audit · hot-reload — müdafiə zirehi</p>
       </div>
     </div>
 
@@ -41,6 +41,8 @@
       <p>· Cihaz kimliyi (HWID) avtomatik yaradılır və baza ilə əlaqələndirilir</p>
       <p>· Item datası <b>/items.json</b>-dən yüklənir — recompile lazım deyil</p>
       <p>· Ticarət <b>atomik tranzaksiya</b> ilə — kəsintidə rollback</p>
+      <p>· Anti-bot: eyni-ms interval analizi → <b>captcha</b> → kick</p>
+      <p>· RBAC rollar + <b>/ban /mute /kick /tp /invisible /spawnitem</b></p>
       <p>· Kilidlər O(1) zəncirlə yoxlanır · qapılar dünya keçidi verir</p>
     </div>
   </div>
@@ -93,6 +95,8 @@
     <div class="hud-row"><span class="k">L</span><span class="v">kilid paneli (icazələr)</span></div>
     <div class="hud-row"><span class="k">QAPI</span><span class="v">üstünə düş / klikla → keç</span></div>
     <div class="hud-row"><span class="k">I → MAĞAZA</span><span class="v">gems ilə WL al · compress</span></div>
+    <div class="hud-row"><span class="k">MOD+</span><span class="v">/ban /mute /kick /tp /invisible</span></div>
+    <div class="hud-row"><span class="k">ADMIN+</span><span class="v">/spawnitem /reload /maintenance on</span></div>
     <div class="hud-row"><span class="k">STATUS</span><span class="v"><a href="/status" target="_blank">server paneli ↗</a></span></div>
   </div>
 </div>

@@ -1,8 +1,8 @@
-# PROTOKOL SPESİFİKASİYASI (v4)
+# PROTOKOL SPESİFİKASİYASI (v5)
 
-> **v4 = v3 + Part 4**: kilidlər, atomik ticarət, mağaza/compress, chat,
-> qapılar və dünya keçidi. Aşağıda v3 paketləri olduğu kimi, yeni v4
-> paketləri isə «(Part 4)» etiketi ilə verilir.
+> **v5 = v4 + Part 5**: anti-bot captcha, klient bütövlük hash-i, RBAC
+> rolları, maintenance. Aşağıda v4 paketləri olduğu kimi, yeni v5
+> paketləri isə «(Part 5)» etiketi ilə verilir.
 
 Binar, bayt-səviyyəsində, **little-endian**. Hər paket ≤ 1400 bayt (bir UDP
 datagramı). Stringlər: `[u8 uzunluq][baytlar UTF-8]`. Blok id-ləri 1 bayt,
@@ -11,6 +11,13 @@ item id-ləri (Part 3-dən) **u16**.
 Brauzer klienti WebSocket (binary frame) ilə, native klientlər saf UDP ilə
 eyni paketləri göndərir. UDP-də identifikasiya üçün hər oyun paketində
 `sessionId` daşınır (server yoxlayır — spoof qoruması).
+
+**v5 dəyişiklikləri (Part 5):** login versiyası 5; yeni C2S paketləri
+CLIENT_HASH(0x13), CAPTCHA_ANSWER(0x14); yeni S2C paketi CAPTCHA(0x96);
+LOGIN_OK-a `role` baytı; CHAT_MSG-ə `role` baytı; snapshot oyunçu
+entity-sinin `extra` baytı = RBAC rolu (badge renderi üçün); LOGIN_FAIL
+kodları 10 (IP limiti), 11 (texniki fasilə), 12 (klient modifikasiya
+olunub); NOTIFY kodları 15 (mute), 16 (captcha yanlış), 17 (icazə yoxdur).
 
 **v4 dəyişiklikləri (Part 4):** login versiyası 4; yeni C2S paketləri
 CHAT(0x08), TRADE_REQ/OFFER/ACCEPT/CANCEL(0x09-0x0C), LOCK_MANAGE(0x0D),
@@ -141,6 +148,22 @@ Keçid → yeni `LOGIN_OK` + `WORLD_DATA`; şifrəli qapı → `DOOR_INFO`;
 [u32 sess][u16 itemID][u16 say]   # qiymət item DB `store` bölməsindən
 ```
 
+### 0x13 CLIENT_HASH — klient bütövlük özəti (Part 5 §2)
+```
+[u32 sessionId][str sha256Hex]
+```
+Klient LOGIN_OK-dan dərhal sonra öz kodunun SHA-256 hash-ini göndərir.
+Server `CLIENT_HASH` konfiqi ilə müqayisə edir (`auto` = göndərilən
+client.js-in öz hash-i). Uyğuşmazlıq → **KICK kod 12** — modifikasiya
+olunmuş klient dərhal qoparılır. Boş konfiq = yoxlama deaktiv.
+
+### 0x14 CAPTCHA_ANSWER — bot yoxlamasının cavabı (Part 5 §1)
+```
+[u32 sessionId][str kod]
+```
+Captcha modalına yazılan 3 rəqəmli kod. Yanlış → NOTIFY 16 (modal
+yenidən göstərilir); düzgün → dondurma qalxır; cavabsız 60s → KICK.
+
 ### 0x12 COMPRESS — valyuta compress / decompress
 ```
 [u32 sess][u16 itemID][u8 əməliyyat][u16 say]
@@ -156,13 +179,19 @@ Keçid → yeni `LOGIN_OK` + `WORLD_DATA`; şifrəli qapı → `DOOR_INFO`;
 ```
 [u32 sessionId][u32 playerId][str jwtToken][i16 spawnX][i16 spawnY]
 [str worldName][u16 worldW][u16 worldH][u16 simRateHz][u16 snapshotEvery]
+[u8 role]                              ← Part 5: RBAC (0-4)
+role: 0=Player, 1=VIP, 2=Moderator, 3=Admin, 4=Developer
 ```
+Klient bundan sonra **dərhal** `0x13 CLIENT_HASH` göndərir (bütövlük).
 
 ### 0x82 LOGIN_FAIL
 ```
 [u8 kod][str mesaj]
 kod: 1=versiya, 2=auth, 3=ad götürülmüş, 4=CİHAZ BANLI, 5=server dolu,
-     6=protokol, 7=yanlış ad, 8=çox cəhd, 9=rate limit
+     6=protokol, 7=yanlış ad, 8=çox cəhd, 9=rate limit,
+     10=IP limiti (Part 5: eyni IP-dən çox hesab),
+     11=texniki fasilə (Part 5: yalnız Moderator+ keçir),
+     12=klient modifikasiya olunub (Part 5: hash uyğuşmur)
 ```
 
 ### 0x83 SNAPSHOT — avtoritet dünya vəziyyəti (30Hz)
@@ -172,8 +201,10 @@ kod: 1=versiya, 2=auth, 3=ad götürülmüş, 4=CİHAZ BANLI, 5=server dolu,
   [u32 entityId][i16 x][i16 y][u8 state][u8 extra]
 }
 state bitləri: 1=sağa baxır, 2=yerdə, 4=hərəkətdə, 128(0x80)=DROP entity-si
-extra: **v3-də həmişə 0** — drop item-i DROP_SPAWN paketindən izlənilir
+extra: drop entity-si üçün 0 (item DROP_SPAWN-dan izlənilir); oyunçu
+entity-si üçün **v5-dən etibarən RBAC rolu** (badge renderi).
 (join-də mövcud drop-ların hamısı üçün DROP_SPAWN göndərilir)
+Görünməz (invisible) moderator adi oyunçuların snapshot-ına DÜŞMÜR.
 ```
 `ack*` alanları YALNIZ qəbul edən oyunçuya aiddir (rubberband lövbəri).
 Entity siyahısı AOI (48 tayl radius, maks 60) ilə filtrlənib — drop-lar da
@@ -257,12 +288,15 @@ kod: 1=inventar doludur, 2=toxumlar qarışmır, 3=artıq böyüyür,
      4=torpaq yoxdur, 5=əkildi, 6=calaq oldu, 7=yığıldı,
      8=kilidlidir (icazən yoxdur), 9=ticarət üçün yer yoxdur,
      10=chat rədd edildi, 11=gems çatmır, 12=item çatmır,
-     13=qapı şifrəsi yanlış, 14=hədəf dünya doludur/mövcud deyil
+     13=qapı şifrəsi yanlış, 14=hədəf dünya doludur/mövcud deyil,
+     15=mute-lisiniz (chat qadağası, Part 5),
+     16=captcha kodu yanlış (Part 5),
+     17=bu əmr üçün icazəniz yoxdur (RBAC, Part 5)
 ```
 
-### 0x8F CHAT_MSG (Part 4 §5)
+### 0x8F CHAT_MSG (Part 4 §5 + Part 5 role)
 ```
-[u32 entityID][str ad][str mətn][u8 növ]
+[u32 entityID][str ad][str mətn][u8 növ][u8 role]   ← role (Part 5)
 ```
 növ: 0=lokal (eyni dünya + ~20 tile radius + speech bubble), 1=`/bc`
 broadcast (bütün server), 2=sistem cavabı (/ping, /find, xətalar).
@@ -307,6 +341,16 @@ Klient proqnozunu geri alır və qırmızı **X "punch effect"** göstərir.
 ```
 sahibinki=1 → redaktə paneli; şifrəli=1 → şifrə modalı; hədəf boş +
 sahibinki=0 → dünya seçim paneli (əsas qapı).
+
+### 0x96 CAPTCHA — bot yoxlaması çağırışı (Part 5 §1)
+```
+[str kod(3)][u8 səbəb][u8 saniyə]
+səbəb: 0 = vurğu intervalı bot-a uyğun (auto-clicker)
+       1 = eyni xanada davamlı fəaliyyət (auto-farm)
+```
+Oyunçu **dondurulur** (input-ları sayılmır) və vizual captcha alır —
+ağac şəklinin üstündə 3 rəqəmli kod, geri sayım `saniyə` ilə. Vaxt
+bitəndə cavab verilməsə oyunçu atılır (kick mesajında "bot" keçir).
 
 ---
 
@@ -358,6 +402,20 @@ server startup-da RAM-a yükləyir — yeni əşya üçün recompile lazım deyi
   dünyada cütləşən qapı yanında spawn olunur; keçid köhnə otağı sync
   saxlayır (World Router).
 - Chat (Part 4): cooldown 300ms; /bc qiyməti `broadcast_cost` (gems).
+- Anti-bot (Part 5): ≥20 dalbadal eyni-ms punch intervalı və ya 30 dəqiqə
+  eyni xanada fəaliyyət → CAPTCHA + dondurma; 60s cavabsız → kick.
+  Heyət (Moderator+) analizə düşmür.
+- IP qoruması (Part 5): eyni IP-dən maks `IP_MAX_SESSIONS` (3) paralel hesab;
+  INPUT/PING xaric ACTION paketləri `IP_ACTION_PPS` (30/san) aşsa IP
+  `IP_BAN_DURATION` (1 saat) müddətinə bloklanır və bütün sessiyaları atılır.
+- RBAC (Part 5): /ban /unban /mute /unmute /kick /tp Moderator+;
+  /invisible Moderator+ (adi oyunçular görmür, heyət görür);
+  /spawnitem /reload /maintenance Admin+; /setrole Developer.
+- Audit (Part 5): trade/drop/pickup/store-buy/spawnitem/ban/mute/unmute/
+  tp/world_switch/invisible/setrole/wealth_alert — hamısı IP+HWID ilə
+  ring-buffer-a yazılır (`GET /admin/audit`, son 256 qeyd).
+- Texniki fasilə (Part 5): `POST /admin/maintenance?on=1` — save + yumşaq
+  kick, yalnız Moderator+ daxil olur (LOGIN_FAIL kod 11).
 
 ## Nümunə ölçülər
 | Paket | Bayt |
@@ -377,3 +435,6 @@ server startup-da RAM-a yükləyir — yeni əşya üçün recompile lazım deyi
 | LOCK_INFO (2 icazə) | ~26 |
 | TILE_DENY | 6 |
 | STORE_BUY / COMPRESS | 9 / 10 |
+| CLIENT_HASH | 72 (u32 + 64 hex) |
+| CAPTCHA_ANSWER | 8 |
+| CAPTCHA | ~12 |

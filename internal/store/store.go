@@ -27,6 +27,12 @@ type User struct {
 	CreatedAt    time.Time
 	LastLoginAt  time.Time
 	LastHWID     string
+
+	// --- Part 5 (TDD §3, §4): RBAC rolu + hesab səviyyəli ban ---
+	Role        int        // 0 Player, 1 VIP, 2 Moderator, 3 Admin, 4 Developer
+	BannedUntil *time.Time // nil = ban yoxdur; keçmiş tarix = müddəti bitib
+	BanReason   string
+	BanBy       string
 }
 
 // Users is the account store (PostgreSQL in production).
@@ -82,6 +88,43 @@ type Inventory interface {
 // an account (used by the admin ban endpoint).
 type HWIDLookup interface {
 	HWIDOfUser(ctx context.Context, username string) (string, error)
+}
+
+// ---- Part 5 (TDD §3/§4): RBAC, hesab banı, audit log ----
+
+// RoleSetter is implemented by stores that support live role changes
+// (Player/VIP/Moderator/Admin/Developer).
+type RoleSetter interface {
+	SetRole(ctx context.Context, id int64, role int) error
+}
+
+// AccountBanner is implemented by stores that support account-level bans
+// (in addition to the HWID bans above).
+type AccountBanner interface {
+	BanAccount(ctx context.Context, id int64, until time.Time, reason, by string) error
+	UnbanAccount(ctx context.Context, id int64) error
+}
+
+// AuditEntry is one immutable audit-log record: WHO did WHAT to WHOM,
+// with the network identity (IP + HWID) attached (TDD Part 5 §4).
+type AuditEntry struct {
+	TS      time.Time `json:"ts"`
+	Event   string    `json:"event"`   // trade / drop / pickup / store_buy / ban / mute / wealth_alert ...
+	Actor   string    `json:"actor"`   // kim etdi
+	Target  string    `json:"target"`  // kimə edildi (boş ola bilər)
+	ItemID  int       `json:"item_id"` // 0 = item yoxdur
+	Count   int       `json:"count"`
+	IP      string    `json:"ip"`
+	HWID    string    `json:"hwid"`
+	Details string    `json:"details"`
+}
+
+// AuditWriter is the audit-log sink (PostgreSQL in production, JSONL file
+// in dev mode). Best-effort: a failing audit write never blocks gameplay,
+// but the entry still lands in the in-memory ring for the admin console.
+type AuditWriter interface {
+	WriteAudit(ctx context.Context, e AuditEntry) error
+	RecentAudit(ctx context.Context, limit int) ([]AuditEntry, error)
 }
 
 // CheckUsername validates the username format before any DB access.

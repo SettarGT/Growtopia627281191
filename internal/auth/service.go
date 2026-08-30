@@ -149,7 +149,21 @@ func (m *Manager) Login(ctx context.Context, mode byte, username, secret, hwid s
 }
 
 // finishLogin touches the account, links the device and issues a fresh JWT.
+// Part 5: hesab səviyyəli ban burada yoxlanılır (müddəti bitibsə avtomatik açılır).
 func (m *Manager) finishLogin(ctx context.Context, u store.User, hwid string) (*Result, byte, string) {
+	if u.BannedUntil != nil {
+		if u.BannedUntil.IsZero() || u.BannedUntil.After(time.Now()) {
+			until := "qalıcı"
+			if !u.BannedUntil.IsZero() {
+				until = u.BannedUntil.Format("2006-01-02 15:04")
+			}
+			return nil, 4, "hesab banlanıb (" + until + "): " + u.BanReason
+		}
+		// müddət bitib — banı təmizlə (best-effort)
+		if ab, ok := m.users.(store.AccountBanner); ok {
+			_ = ab.UnbanAccount(ctx, u.ID)
+		}
+	}
 	if err := m.users.TouchLogin(ctx, u.ID, hwid, time.Now()); err != nil {
 		m.log.Warn("touch login failed", "err", err, "user", u.Username)
 	}

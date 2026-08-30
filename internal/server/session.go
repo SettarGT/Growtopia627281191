@@ -21,6 +21,7 @@ type Session struct {
 	token    string
 	kind     string // "ws" | "udp"
 	addr     string
+	role     byte // Part 5: RBAC (auth nəticəsindən)
 
 	authed        atomic.Bool
 	loginInFlight atomic.Bool
@@ -31,8 +32,8 @@ type Session struct {
 	// TDD Part 4 §6 World Router)
 	room atomic.Pointer[game.Room]
 
-	out  chan []byte
-	done chan struct{}
+	out    chan []byte
+	done   chan struct{}
 	bucket *ratelimit.Bucket
 	srv    *Server
 
@@ -57,6 +58,15 @@ func (s *Session) Room() *game.Room { return s.room.Load() }
 
 // Username implements game.SessionRef.
 func (s *Session) Username() string { return s.username }
+
+// Role implements game.SessionRef (Part 5 RBAC).
+func (s *Session) Role() byte { return s.role }
+
+// HWID implements game.SessionRef (Part 5: ban/audit üçün).
+func (s *Session) HWID() string { return s.hwid }
+
+// RemoteIP — audit log üçün IP hissəsi.
+func (s *Session) RemoteIP() string { return IPOf(s.addr) }
 
 // UserID implements game.SessionRef.
 func (s *Session) UserID() int64 { return s.userID }
