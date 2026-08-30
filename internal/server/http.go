@@ -30,6 +30,13 @@ func (s *Server) buildMux() *http.ServeMux {
 		_, _ = w.Write([]byte("ok"))
 	})
 	mux.HandleFunc("/status.json", s.handleStatusJSON)
+	// TDD Part 3 §1: item datası xarici JSON-dan gəlir və klientə də xidmət
+	// olunur — yeni əşya üçün yenidən derləmə lazım deyil.
+	mux.HandleFunc("/items.json", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(s.games.ItemDB().JSON())
+	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		serveStatic(w, r, webapp.Static(), "status.html")
 	})
@@ -107,6 +114,7 @@ func (s *Server) handleStatusJSON(w http.ResponseWriter, _ *http.Request) {
 	}
 	savesTotal, saveMs, saveRaw, saveBlob := s.games.SaveStats()
 	dropsSpawned, dropsPicked, placesOK, placesRej, punchesRej := s.games.DropStats()
+	planted, spliced, harvested := s.games.PlantStats()
 
 	resp := StatusJSON{
 		Uptime:         time.Since(s.startAt).Round(time.Second).String(),
@@ -134,6 +142,9 @@ func (s *Server) handleStatusJSON(w http.ResponseWriter, _ *http.Request) {
 		Drops: dropInfo{
 			Spawned: dropsSpawned, Picked: dropsPicked,
 			PlacesOK: placesOK, PlacesRejected: placesRej, PunchesRejected: punchesRej,
+		},
+		Plants: plantInfo{
+			Planted: planted, Spliced: spliced, Harvested: harvested,
 		},
 		SessionList: views,
 		RecentLogs:  s.ring.Lines(80),

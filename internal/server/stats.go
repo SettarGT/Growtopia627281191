@@ -123,6 +123,7 @@ type StatusJSON struct {
 	Worlds        []worldInfo      `json:"worlds"`
 	Saves         saveInfo         `json:"saves"`
 	Drops         dropInfo         `json:"drops"`
+	Plants        plantInfo        `json:"plants"`
 	SessionList   []SessionView    `json:"session_list"`
 	RecentLogs    []string         `json:"recent_logs"`
 	Runtime       runtimeInfo      `json:"runtime"`
@@ -146,6 +147,12 @@ type dropInfo struct {
 	PlacesOK       int64 `json:"places_ok"`
 	PlacesRejected int64 `json:"places_rejected"`
 	PunchesRejected int64 `json:"punches_rejected"`
+}
+
+type plantInfo struct {
+	Planted   int64 `json:"planted"`
+	Spliced   int64 `json:"spliced"`
+	Harvested int64 `json:"harvested"`
 }
 
 type saveInfo struct {

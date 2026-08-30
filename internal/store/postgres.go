@@ -145,29 +145,25 @@ func (p *PGStore) HWIDOfUser(ctx context.Context, username string) (string, erro
 
 // ---- Inventory ----
 
-// LoadInventory reads the persisted item stacks of an account.
-func (p *PGStore) LoadInventory(ctx context.Context, userID int64) (map[byte]uint16, error) {
+// LoadInventory reads the persisted inventory JSON of an account.
+func (p *PGStore) LoadInventory(ctx context.Context, userID int64) (string, error) {
 	row := p.pool.QueryRow(ctx, `SELECT inventory FROM users WHERE id = $1`, userID)
 	var raw *string
 	if err := row.Scan(&raw); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
+			return "", ErrNotFound
 		}
-		return nil, err
+		return "", err
 	}
-	if raw == nil || *raw == "" {
-		return nil, nil
+	if raw == nil {
+		return "", nil
 	}
-	return decodeInventoryJSON(*raw)
+	return *raw, nil
 }
 
-// SaveInventory upserts the item stacks of an account.
-func (p *PGStore) SaveInventory(ctx context.Context, userID int64, inv map[byte]uint16) error {
-	raw, err := encodeInventoryJSON(inv)
-	if err != nil {
-		return err
-	}
-	_, err = p.pool.Exec(ctx, `UPDATE users SET inventory = $2 WHERE id = $1`, userID, raw)
+// SaveInventory upserts the inventory JSON of an account.
+func (p *PGStore) SaveInventory(ctx context.Context, userID int64, raw string) error {
+	_, err := p.pool.Exec(ctx, `UPDATE users SET inventory = $2 WHERE id = $1`, userID, raw)
 	return err
 }
 

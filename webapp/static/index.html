@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GT Core — Part 2 Test Mühiti</title>
+<title>GT Core — Part 3 Test Mühiti</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -14,8 +14,8 @@
     <div class="brand">
       <div class="brand-mark"></div>
       <div>
-        <h1>GT CORE <span class="ver">PART 2</span></h1>
-        <p>Blok dünyası: qırma · drop · inventar · hazard — server-avtoritet</p>
+        <h1>GT CORE <span class="ver">PART 3</span></h1>
+        <p>Toxum · calaq · böyümə · harvest — item DB xarici konfiqdə, RNG tam serverdə</p>
       </div>
     </div>
 
@@ -39,6 +39,7 @@
       <p>· Şifrələr <b>Argon2id</b> ilə salt-lanaraq saxlanılır</p>
       <p>· Oturum <b>JWT</b> tokeni ilə idarə olunur, brauzerdə saxlanılır</p>
       <p>· Cihaz kimliyi (HWID) avtomatik yaradılır və baza ilə əlaqələndirilir</p>
+      <p>· Item datası <b>/items.json</b>-dən yüklənir — recompile lazım deyil</p>
     </div>
   </div>
 </div>
@@ -55,6 +56,8 @@
     <div class="hud-row"><span class="k">ONLAYN</span><span id="hOnline" class="v">–</span></div>
     <div class="hud-row"><span class="k">RUBBERBAND</span><span id="hCorr" class="v warn">0</span></div>
     <div class="hud-row"><span class="k">YERDƏ ITEM</span><span id="hDrops" class="v">0</span></div>
+    <div class="hud-row"><span class="k">BİTKİ</span><span id="hPlants" class="v">0</span></div>
+    <div class="hud-row"><span class="k">GEMS</span><span id="hGems" class="v">0</span></div>
     <div class="hud-row"><span class="k">TRAFFIC</span><span id="hTraffic" class="v">–</span></div>
   </div>
 
@@ -75,10 +78,13 @@
     <div class="hud-title">İDARƏ</div>
     <div class="hud-row"><span class="k">A / D</span><span class="v">hərəkət</span></div>
     <div class="hud-row"><span class="k">W / SPACE</span><span class="v">tullan</span></div>
-    <div class="hud-row"><span class="k">SOL KLİK</span><span class="v">bloka vur (torpaq 1, daş 3, obsidian 10)</span></div>
-    <div class="hud-row"><span class="k">SAĞ KLİK</span><span class="v">seçili bloku qoy</span></div>
+    <div class="hud-row"><span class="k">SOL KLİK</span><span class="v">bloka vur / ağacı yığ</span></div>
+    <div class="hud-row"><span class="k">SAĞ KLİK</span><span class="v">seçili bloku qoy / toxumu ək</span></div>
     <div class="hud-row"><span class="k">1 … 9</span><span class="v">hotbar seçimi</span></div>
+    <div class="hud-row"><span class="k">I / E</span><span class="v">inventar pəncərəsi (16 slot)</span></div>
     <div class="hud-row"><span class="k">Q</span><span class="v">seçili itemi yerə at</span></div>
+    <div class="hud-row"><span class="k">TOXUM</span><span class="v">boş xana + altında qatı blok</span></div>
+    <div class="hud-row"><span class="k">CALAQ</span><span class="v">əkilmiş toxumun üstünə ikinci toxum (101+107→106!)</span></div>
     <div class="hud-row"><span class="k">LAVA</span><span class="v warn">zərər + itələmə!</span></div>
     <div class="hud-row"><span class="k">STATUS</span><span class="v"><a href="/status" target="_blank">server paneli ↗</a></span></div>
   </div>
@@ -86,6 +92,12 @@
 
 <!-- ======================= HOTBAR ======================= -->
 <div id="hotbar" class="hotbar"></div>
+
+<!-- ======================= INVENTORY PANEL (Part 3) ======================= -->
+<div id="invPanel" class="inv-panel hidden"></div>
+
+<!-- ======================= TOASTS (Part 3) ======================= -->
+<div id="toasts" class="toasts"></div>
 
 <div id="netBanner" class="net-banner hidden">qoşulur…</div>
 

@@ -70,12 +70,12 @@ type Presence interface {
 	OnlineCount(ctx context.Context) (int, error)
 }
 
-// Inventory persists per-account item stacks (itemID -> count). Part 3
-// will extend this into the full inventory/seed system; the storage seam
-// already exists so nothing has to be re-architected later.
+// Inventory persists the per-account inventory as an opaque JSON string
+// (v3: slot massivi [{"i":id,"c":count},...]; köhnə map formatı da oxunur).
+// Format oyun nüvəsinə (game.Inventory) aiddir — store yalnız saxlayır.
 type Inventory interface {
-	LoadInventory(ctx context.Context, userID int64) (map[byte]uint16, error) // nil = never saved
-	SaveInventory(ctx context.Context, userID int64, inv map[byte]uint16) error
+	LoadInventory(ctx context.Context, userID int64) (string, error) // "" = never saved
+	SaveInventory(ctx context.Context, userID int64, raw string) error
 }
 
 // HWIDLookup is implemented by stores that can resolve the last device of

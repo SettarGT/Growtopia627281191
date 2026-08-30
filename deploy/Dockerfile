@@ -4,6 +4,7 @@ WORKDIR /src
 COPY go.mod ./
 COPY vendor/ vendor/
 COPY cmd/ cmd/
+COPY config/ config/
 COPY internal/ internal/
 COPY webapp/ webapp/
 RUN CGO_ENABLED=0 GOFLAGS=-mod=vendor go build -trimpath -ldflags="-s -w" -o /out/gameserver ./cmd/gameserver

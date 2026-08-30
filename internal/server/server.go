@@ -111,6 +111,7 @@ func New(cfg *config.Config, log *slog.Logger, ring *LogRing,
 		SnapshotEvery: cfg.SnapshotEvery,
 		SaveInterval:  cfg.SaveInterval,
 		UnloadAfter:   cfg.UnloadAfter,
+		ItemsFile:     cfg.ItemsFile,
 	})
 	return s
 }

@@ -164,3 +164,84 @@ input:focus { border-color: var(--accent); }
   position: absolute; left: 5px; top: 2px;
   font-family: var(--mono); font-size: 9px; color: var(--muted);
 }
+
+/* ======================= Part 3: inventar paneli + toast ==================== */
+.inv-panel {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  background: rgba(16, 20, 28, 0.94);
+  border: 1px solid rgba(126, 201, 126, 0.35);
+  border-radius: 10px;
+  padding: 14px 16px;
+  z-index: 60;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(6px);
+}
+.inv-panel.hidden { display: none; }
+.inv-title {
+  font: 700 13px ui-monospace, monospace;
+  color: #d7e6d7;
+  letter-spacing: 0.08em;
+  margin-bottom: 10px;
+}
+.inv-sub { color: #8fae8f; font-weight: 400; margin-left: 6px; }
+.inv-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 44px);
+  gap: 6px;
+}
+.inv-slot {
+  width: 44px; height: 44px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  display: flex; align-items: center; justify-content: center;
+  position: relative;
+  cursor: pointer;
+}
+.inv-slot:hover { border-color: rgba(126, 201, 126, 0.6); }
+.inv-slot.sel { border-color: #7ec97e; box-shadow: 0 0 0 2px rgba(126, 201, 126, 0.35); }
+.inv-slot.empty { cursor: default; }
+.inv-slot .cnt {
+  position: absolute; right: 3px; bottom: 1px;
+  font: 700 10px ui-monospace, monospace;
+  color: #fff; text-shadow: 0 1px 2px #000;
+}
+.inv-note {
+  margin-top: 10px;
+  font: 400 11px ui-monospace, monospace;
+  color: #7d8f7d;
+}
+.swatch.seed { border-radius: 50% 50% 50% 50% / 60% 60% 40% 40%; }
+.swatch.gem { border-radius: 3px; transform: rotate(45deg) scale(0.8); }
+
+/* toast bildirişləri */
+.toasts {
+  position: fixed;
+  left: 50%;
+  top: 74px;
+  transform: translateX(-50%);
+  display: flex; flex-direction: column; gap: 6px;
+  z-index: 70;
+  pointer-events: none;
+}
+.toast {
+  font: 600 13px ui-monospace, monospace;
+  padding: 8px 16px;
+  border-radius: 8px;
+  color: #f2f6f2;
+  background: rgba(20, 26, 36, 0.92);
+  border-left: 3px solid #8fae8f;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4);
+  animation: toast-in 0.22s ease-out;
+}
+.toast.warn { border-left-color: #e8b04a; color: #ffe9c2; }
+.toast.ok { border-left-color: #7ec97e; }
+.toast.info { border-left-color: #6aa7e8; }
+.toast.out { opacity: 0; transform: translateY(-8px); transition: all 0.3s; }
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(-10px); }
+  to { opacity: 1; transform: translateY(0); }
+}

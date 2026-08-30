@@ -6,14 +6,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/settargt/gtcore/internal/protocol"
 )
 
-// PunchesToBreak is now per-block-type (see Blocks registry).
-
 // DamageReset is how long block damage persists without new punches before
-// the server restores the tile to full health (TDD: 5 saniyə).
+// the server restores the tile to full health (TDD Part 2: 5 saniyə).
 const DamageReset = 5 * 1e9 // ns
 
 // PunchCooldownNs limits punch frequency server-side.
@@ -25,26 +24,65 @@ const (
 	DefaultWorldH = 60
 )
 
+// Plant — bir xanada böyüyən toxum/ağac (TDD Part 3 §3).
+// Şərhlər: serverdə TAYMER YOXDUR — yalnız iki timestamp saxlanılır:
+// Plant_Timestamp (əkilmə) və Harvest_Timestamp (hazır olacaq vaxt).
+// Taymer əvəzinə klient (Current_Time - Plant_Timestamp) fərqinə baxaraq
+// böyümə mərhələsini ÖZÜ hesablayıb göstərir.
+type Plant struct {
+	Item       uint16    // toxum item id
+	PlantedAt  time.Time // əkilmə anı
+	HarvestAt  time.Time // hazır olacaq an = əkilmə + Grow_Time
+}
+
+// Grown — ağac tam böyüyübmü?
+func (p *Plant) Grown(now time.Time) bool { return !now.Before(p.HarvestAt) }
+
+// Progress — 0..1 böyümə faizi (render mərhələləri üçün).
+func (p *Plant) Progress(now time.Time) float64 {
+	if p.HarvestAt.Equal(p.PlantedAt) {
+		return 1
+	}
+	d := p.HarvestAt.Sub(p.PlantedAt).Seconds()
+	if d <= 0 {
+		return 1
+	}
+	e := now.Sub(p.PlantedAt).Seconds()
+	if e < 0 {
+		return 0
+	}
+	if e > d {
+		return 1
+	}
+	return e / d
+}
+
 // World is the layered tile grid of one world, held fully in RAM while the
 // world is loaded (TDD §4 Part 1: no database query happens on block edits).
 //
 // Layers:
 //   0 = foreground (qatı bloklar — collision)
 //   1 = background (divarlar — collision-a təsir etmir)
-//   2 = overlay/objects (qapılar və xüsusi obyektlər)
+//   2 = overlay/objects (əsas qapı kimi xüsusi obyektlər)
 type World struct {
-	Name   string
-	W, H   int
-	Layers [][]byte // [LayerCount][W*H]
+	Name     string
+	W, H     int
+	Layers   [][]byte // [LayerCount][W*H]
 	Revision int64
+	Plants   map[int]*Plant // tileIndex -> plant (actor-owned)
+	db       *ItemDB
 }
 
 // NewDefaultWorld generates the Part 2 test world: 100x60 tiles with a
 // bedrock frame (bottom row + side columns), a dirt/rock ground, floating
 // platforms, lava pools and the main door.
-func NewDefaultWorld(name string) *World {
+func NewDefaultWorld(name string, db *ItemDB) *World {
+	if db == nil {
+		db = DefaultItemDB()
+	}
 	w, h := DefaultWorldW, DefaultWorldH
-	world := &World{Name: name, W: w, H: h, Revision: 1}
+	world := &World{Name: name, W: w, H: h, Revision: 1, db: db,
+		Plants: map[int]*Plant{}}
 	world.Layers = make([][]byte, LayerCount)
 	for i := range world.Layers {
 		world.Layers[i] = make([]byte, w*h)
@@ -116,7 +154,7 @@ func (w *World) EnsureDoor() {
 	// find the surface row at DoorCol (first solid fg tile)
 	surface := w.H - 1
 	for y := 0; y < w.H; y++ {
-		if SolidBlock(w.LayerTile(LayerFG, DoorCol, y)) {
+		if w.db.TileSolid(w.LayerTile(LayerFG, DoorCol, y)) {
 			surface = y
 			break
 		}
@@ -172,7 +210,7 @@ func (w *World) SolidAt(tx, ty int) bool {
 	if ty < 0 {
 		return false // open sky
 	}
-	return SolidBlock(w.Layers[LayerFG][ty*w.W+tx])
+	return w.db.TileSolid(w.Layers[LayerFG][ty*w.W+tx])
 }
 
 // WidthTiles implements CollisionWorld.
@@ -195,16 +233,42 @@ func (w *World) SurfaceY(tileX int) float64 {
 	return float64(w.H-1)*TileSize - halfH - 0.01
 }
 
-// EncodeBlob serializes the layered grid and compresses it with zlib.
+// PlantAt — xanadakı bitki (yoxdursa nil).
+func (w *World) PlantAt(x, y int) *Plant {
+	if w.Plants == nil || !w.InBounds(x, y) {
+		return nil
+	}
+	return w.Plants[y*w.W+x]
+}
+
+// SetPlant — xanaya bitki qoyur / silir (id=nil).
+func (w *World) SetPlant(x, y int, p *Plant) {
+	if w.Plants == nil {
+		w.Plants = map[int]*Plant{}
+	}
+	if !w.InBounds(x, y) {
+		return
+	}
+	key := y*w.W + x
+	if p == nil {
+		delete(w.Plants, key)
+		return
+	}
+	w.Plants[key] = p
+}
+
+// EncodeBlob serializes the layered grid + plants and compresses it with zlib.
 //
-// Layout (v2): [u16 width][u16 height][u8 layerCount=3]
+// Layout (v3): [u16 width][u16 height][u8 layerCount=3]
 //              [layer0 (fg) w*h][layer1 (bg) w*h][layer2 (overlay) w*h]
-// This is the *single* binary blob that is both broadcast to clients
-// (S2CWorldData) and persisted to the database (worlds.data BYTEA) —
-// one world == one row == one cell, never one row per block.
+//              [u16 plantCount] x {[u16 tx][u16 ty][u16 item]
+//                                  [u32 plantedAtSec][u32 harvestAtSec]}
+// v2 = layers-only (uzunluq dəqiq 5+3wh), v1 = tək layer (4+wh) — hər ikisi
+// DecodeBlob tərəfindən avtomatik miqrasiya olunur.
+// Bu, həm S2CWorldData paketi, həm bazadakı worlds.data hüceyrəsidir.
 func (w *World) EncodeBlob() ([]byte, error) {
 	var raw bytes.Buffer
-	raw.Grow(5 + LayerCount*len(w.Layers[LayerFG]))
+	raw.Grow(5 + LayerCount*len(w.Layers[LayerFG]) + 2 + 15*len(w.Plants))
 	var hdr [5]byte
 	binary.LittleEndian.PutUint16(hdr[0:2], uint16(w.W))
 	binary.LittleEndian.PutUint16(hdr[2:4], uint16(w.H))
@@ -213,6 +277,25 @@ func (w *World) EncodeBlob() ([]byte, error) {
 	for l := 0; l < LayerCount; l++ {
 		raw.Write(w.Layers[l])
 	}
+
+	// --- plants (v3 bölməsi) ---
+	var pl bytes.Buffer
+	cnt := uint16(0)
+	for key, p := range w.Plants {
+		x, y := key%w.W, key/w.W
+		var rec [14]byte
+		binary.LittleEndian.PutUint16(rec[0:2], uint16(x))
+		binary.LittleEndian.PutUint16(rec[2:4], uint16(y))
+		binary.LittleEndian.PutUint16(rec[4:6], p.Item)
+		binary.LittleEndian.PutUint32(rec[6:10], uint32(p.PlantedAt.Unix()))
+		binary.LittleEndian.PutUint32(rec[10:14], uint32(p.HarvestAt.Unix()))
+		pl.Write(rec[:])
+		cnt++
+	}
+	var cntBuf [2]byte
+	binary.LittleEndian.PutUint16(cntBuf[:], cnt)
+	raw.Write(cntBuf[:])
+	raw.Write(pl.Bytes())
 
 	var out bytes.Buffer
 	zw := zlib.NewWriter(&out)
@@ -225,9 +308,20 @@ func (w *World) EncodeBlob() ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// DecodeBlob inflates and parses a world blob (v2 layered, or v1 Part 1
-// single-layer which is transparently migrated).
-func DecodeBlob(name string, blob []byte) (*World, error) {
+// EncodeBlobTiles — yalnız tile bölməsini yazır (plant-larsız, köhnə v2).
+func (w *World) EncodeBlobTiles() ([]byte, error) {
+	saved := w.Plants
+	w.Plants = nil
+	defer func() { w.Plants = saved }()
+	return w.EncodeBlob()
+}
+
+// DecodeBlob inflates and parses a world blob (v3 plants, v2 layered,
+// v1 Part 1 single-layer — transparent migration).
+func DecodeBlob(name string, blob []byte, db *ItemDB) (*World, error) {
+	if db == nil {
+		db = DefaultItemDB()
+	}
 	zr, err := zlib.NewReader(bytes.NewReader(blob))
 	if err != nil {
 		return nil, fmt.Errorf("world: zlib: %w", err)
@@ -245,46 +339,63 @@ func DecodeBlob(name string, blob []byte) (*World, error) {
 	if w < 1 || h < 1 || w > 512 || h > 512 {
 		return nil, fmt.Errorf("world: bad dimensions %dx%d", w, h)
 	}
+	area := w * h
 
-	// v2: [5-byte header][3 layers]
-	if len(raw) == 5+LayerCount*w*h && raw[4] == LayerCount {
-		world := &World{Name: name, W: w, H: h}
+	world := &World{Name: name, W: w, H: h, db: db, Plants: map[int]*Plant{}}
+
+	// v2/v3: [5-byte header][3 layers]...
+	if raw[4] == LayerCount && len(raw) >= 5+LayerCount*area {
 		world.Layers = make([][]byte, LayerCount)
 		for l := 0; l < LayerCount; l++ {
-			world.Layers[l] = make([]byte, w*h)
-			copy(world.Layers[l], raw[5+l*w*h:5+(l+1)*w*h])
+			world.Layers[l] = make([]byte, area)
+			copy(world.Layers[l], raw[5+l*area:5+(l+1)*area])
+		}
+		// v3: qalan baytlar plant bölməsidir
+		rest := raw[5+LayerCount*area:]
+		if len(rest) >= 2 {
+			n := int(binary.LittleEndian.Uint16(rest[0:2]))
+			if len(rest) == 2+14*n {
+				for i := 0; i < n; i++ {
+					rec := rest[2+14*i : 2+14*(i+1)]
+					x := int(binary.LittleEndian.Uint16(rec[0:2]))
+					y := int(binary.LittleEndian.Uint16(rec[2:4]))
+					item := binary.LittleEndian.Uint16(rec[4:6])
+					planted := int64(binary.LittleEndian.Uint32(rec[6:10]))
+					harvest := int64(binary.LittleEndian.Uint32(rec[10:14]))
+					if world.InBounds(x, y) && db.IsSeed(item) {
+						world.Plants[y*w+x] = &Plant{
+							Item:       item,
+							PlantedAt:  time.Unix(planted, 0),
+							HarvestAt:  time.Unix(harvest, 0),
+						}
+					}
+				}
+			} else if len(rest) != 0 {
+				return nil, fmt.Errorf("world: plant bölməsi xətalı (%d bayt)", len(rest))
+			}
 		}
 		return world, nil
 	}
 
 	// v1 (Part 1): [4-byte header][single fg layer]
-	if len(raw) == 4+w*h {
-		return migrateV1(name, w, h, raw[4:]), nil
+	if len(raw) == 4+area {
+		world.Layers = make([][]byte, LayerCount)
+		for l := 0; l < LayerCount; l++ {
+			world.Layers[l] = make([]byte, area)
+		}
+		copy(world.Layers[LayerFG], raw[4:4+area])
+		// enforce the bedrock frame
+		for x := 0; x < w; x++ {
+			world.SetLayerTile(LayerFG, x, h-1, BlockBedrock)
+		}
+		for y := 0; y < h; y++ {
+			world.SetLayerTile(LayerFG, 0, y, BlockBedrock)
+			world.SetLayerTile(LayerFG, w-1, y, BlockBedrock)
+		}
+		world.EnsureDoor()
+		return world, nil
 	}
 	return nil, fmt.Errorf("world: unexpected blob size %d for %dx%d", len(raw), w, h)
-}
-
-// migrateV1 upgrades a Part 1 world to the layered v2 grid: old tiles become
-// the foreground layer, a bedrock frame is enforced and the main door is
-// added.
-func migrateV1(name string, w, h int, oldTiles []byte) *World {
-	world := &World{Name: name, W: w, H: h}
-	world.Layers = make([][]byte, LayerCount)
-	for l := 0; l < LayerCount; l++ {
-		world.Layers[l] = make([]byte, w*h)
-	}
-	copy(world.Layers[LayerFG], oldTiles)
-	// enforce the bedrock frame
-	for x := 0; x < w; x++ {
-		world.SetLayerTile(LayerFG, x, h-1, BlockBedrock)
-	}
-	for y := 0; y < h; y++ {
-		world.SetLayerTile(LayerFG, 0, y, BlockBedrock)
-		world.SetLayerTile(LayerFG, w-1, y, BlockBedrock)
-	}
-	// old dirt ids (1) keep their meaning; old bedrock (2) too.
-	world.EnsureDoor()
-	return world
 }
 
 // WorldDataPacket builds the join packet for this world.

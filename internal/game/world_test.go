@@ -7,8 +7,11 @@ import (
 	"testing"
 )
 
+// db — testlər üçün standart item bazası.
+func db() *ItemDB { return DefaultItemDB() }
+
 func TestDefaultWorldShape(t *testing.T) {
-	w := NewDefaultWorld("start")
+	w := NewDefaultWorld("start", db())
 	if w.W != 100 || w.H != 60 {
 		t.Fatalf("ölçü: %dx%d", w.W, w.H)
 	}
@@ -18,8 +21,8 @@ func TestDefaultWorldShape(t *testing.T) {
 	if w.Tile(0, 30) != BlockBedrock || w.Tile(99, 30) != BlockBedrock {
 		t.Fatal("yan divarlar bedrock olmalıdır")
 	}
-	if !Breakable(w.Tile(50, 56)) {
-		t.Fatal("səth torpaq olmalıdır")
+	if d := db(); d.TileHits(w.Tile(50, 56)) <= 0 {
+		t.Fatal("səth torpaq olmalıdır (qırıla bilən)")
 	}
 	// lava hovuzu: col 20, row 55 (4 blok enində)
 	if w.Tile(20, 55) != BlockLava || w.Tile(23, 55) != BlockLava {
@@ -56,7 +59,7 @@ func TestDefaultWorldShape(t *testing.T) {
 }
 
 func TestWorldBlobV2Roundtrip(t *testing.T) {
-	w := NewDefaultWorld("start")
+	w := NewDefaultWorld("start", db())
 	w.SetLayerTile(LayerFG, 10, 20, BlockDirt)
 	w.SetLayerTile(LayerBG, 10, 20, BlockBgDirt)
 	w.SetLayerTile(LayerOverlay, 12, 21, BlockDoor)
@@ -71,7 +74,7 @@ func TestWorldBlobV2Roundtrip(t *testing.T) {
 		t.Fatalf("zlib sıxılma işləmədi: raw=%d blob=%d", 5+LayerCount*w.W*w.H, len(blob))
 	}
 
-	got, err := DecodeBlob("start", blob)
+	got, err := DecodeBlob("start", blob, db())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +109,7 @@ func TestWorldBlobV1Migration(t *testing.T) {
 	zw.Write(raw.Bytes())
 	zw.Close()
 
-	got, err := DecodeBlob("legacy", z.Bytes())
+	got, err := DecodeBlob("legacy", z.Bytes(), db())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,16 +129,16 @@ func TestWorldBlobV1Migration(t *testing.T) {
 }
 
 func TestWorldBlobRejectsGarbage(t *testing.T) {
-	if _, err := DecodeBlob("x", []byte("not-zlib")); err == nil {
+	if _, err := DecodeBlob("x", []byte("not-zlib"), db()); err == nil {
 		t.Fatal("zibillə rədd edilməlidir")
 	}
-	if _, err := DecodeBlob("x", nil); err == nil {
+	if _, err := DecodeBlob("x", nil, db()); err == nil {
 		t.Fatal("boş blob rədd edilməlidir")
 	}
 }
 
 func TestSolidAtBounds(t *testing.T) {
-	w := NewDefaultWorld("start")
+	w := NewDefaultWorld("start", db())
 	if !w.SolidAt(-1, 10) {
 		t.Fatal("sol divar solid olmalıdır")
 	}
@@ -155,7 +158,7 @@ func TestSolidAtBounds(t *testing.T) {
 }
 
 func TestEnsureDoor(t *testing.T) {
-	w := NewDefaultWorld("start")
+	w := NewDefaultWorld("start", db())
 	// qapını sil və üstünü bağla
 	doorY := -1
 	for y := 0; y < w.H; y++ {
@@ -178,22 +181,29 @@ func TestEnsureDoor(t *testing.T) {
 }
 
 func TestBlockRegistry(t *testing.T) {
-	if Blocks[BlockDirt].Hits != 1 || Blocks[BlockRock].Hits != 3 || Blocks[BlockObsidian].Hits != 10 {
+	d := db()
+	if d.TileHits(BlockDirt) != 1 || d.TileHits(BlockRock) != 3 || d.TileHits(BlockObsidian) != 10 {
 		t.Fatal("vuruş sayı TDD ilə üst-üstə düşmür")
 	}
-	if Breakable(BlockBedrock) || Breakable(BlockDoor) {
-		t.Fatal("bedrock/qapı qırılmaz olmalıdır")
+	if d.TileHits(BlockBedrock) != 0 || d.TileHits(BlockDoor) != 0 {
+		t.Fatal("bedrock/əsas qapı qırılmaz olmalıdır")
 	}
-	if SolidBlock(BlockLava) || SolidBlock(BlockBgDirt) {
+	if d.TileSolid(BlockLava) || d.TileSolid(BlockBgDirt) {
 		t.Fatal("lava və bg divar solid deyil")
 	}
-	if !Blocks[BlockLava].Hazard {
+	if !d.TileHazard(BlockLava) {
 		t.Fatal("lava hazard-dır")
 	}
-	if PlaceableOn(BlockBgDirt, LayerFG) || !PlaceableOn(BlockBgDirt, LayerBG) {
+	if d.IsPlaceable(uint16(BlockBgDirt), LayerFG) || !d.IsPlaceable(uint16(BlockBgDirt), LayerBG) {
 		t.Fatal("bg divar yalnız bg layer-ə qoyula bilər")
 	}
-	if PlaceableOn(BlockDoor, LayerOverlay) {
-		t.Fatal("qapı item kimi qoyula bilməz (world obyektidir)")
+	if d.IsPlaceable(uint16(BlockDoor), LayerOverlay) {
+		t.Fatal("əsas qapı item kimi qoyula bilməz (world obyektidir)")
+	}
+	if !d.IsPlaceable(uint16(BlockDoorPlc), LayerFG) {
+		t.Fatal("qoyula bilən qapı bloku fg-yə qoyula bilməlidir")
+	}
+	if d.TileSolid(BlockDoorPlc) {
+		t.Fatal("qapı bloku keçilə olmalıdır (non-solid)")
 	}
 }

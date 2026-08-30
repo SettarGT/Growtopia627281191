@@ -1,5 +1,5 @@
 /* =============================================================================
-   GT CORE — Part 2 web test client
+   GT CORE — Part 3 web test client
    -----------------------------------------------------------------------------
    Bu klient yalnız "ekran və klaviatura"dır (TDD §1):
      - serverə yalnız HƏRƏKƏT NİYYƏTİ (input mask) göndərir,
@@ -8,16 +8,23 @@
    Klient tərəfdə client-side prediction + server reconciliation işləyir.
    Part 2: 3 layer dünya (bg/fg/overlay), blok qırma (hits + çatlar), item
    drop + maqnit + inventar, blok qoyma, lava hazard, qapı.
+   Part 3: slotlu inventar (16), item DB (/items.json), toxum əkmə, calaq,
+   4 mərhələli böyümə (klient hesablayır), harvest RNG (tam server tərəfli).
    ============================================================================= */
 "use strict";
 
 /* ------------------------------ protocol ---------------------------------- */
-const PROTO_VER = 2;
+const PROTO_VER = 3;
 const C2S = { LOGIN: 0x01, INPUT: 0x02, PING: 0x03, PUNCH: 0x04, LOGOUT: 0x05, PLACE: 0x06, DROP_ITEM: 0x07 };
 const S2C = {
   LOGIN_OK: 0x81, LOGIN_FAIL: 0x82, SNAPSHOT: 0x83, PONG: 0x84, BLOCK: 0x85, KICK: 0x86, WORLD: 0x87,
   TILE_DMG: 0x88, DROP_SPAWN: 0x89, DROP_REMOVE: 0x8A, INVENTORY: 0x8B, EFFECT: 0x8C,
+  PLANT: 0x8D, NOTIFY: 0x8E,
 };
+const NOTIFY = {
+  INV_FULL: 1, NO_MIX: 2, GROWING: 3, NO_GROUND: 4, PLANTED: 5, SPLICED: 6, HARVESTED: 7,
+};
+const PLANT_FLAG = { SPLICE: 1, HARVEST: 2 };
 const INPUT = { LEFT: 1, RIGHT: 2, JUMP: 4, DOWN: 8 };
 const LAYER = { FG: 0, BG: 1, OVERLAY: 2 };
 
@@ -60,6 +67,25 @@ const BLOCKS = {
   7: { name: "divar", hits: 1, fill: "#8a6f4d", edge: "#6b5538", drop: true }, // bg
 };
 const blockDef = (id) => BLOCKS[id] || { name: "?", fill: "#ff00ff", edge: "#aa00aa" };
+
+/* ------------------------------ item db (Part 3) ---------------------------
+   Server /items.json endpointindən yüklənir: yeni əşya üçün recompile lazım
+   deyil (TDD §1). Yüklənməyincə blok cədvəli fallback olur. */
+const S_ITEMS = { items: new Map(), maxSlots: 16, ready: false };
+function itemDef(id) {
+  const d = S_ITEMS.items.get(id);
+  if (d) return d;
+  return blockDef(id);
+}
+async function loadItemDB() {
+  try {
+    const r = await fetch("/items.json");
+    const j = await r.json();
+    S_ITEMS.maxSlots = j.max_slots || 16;
+    for (const it of j.items || []) S_ITEMS.items.set(it.id, it);
+    S_ITEMS.ready = true;
+  } catch (e) { console.warn("items.json yüklənmədi, blok fallback:", e); }
+}
 
 /* ------------------------------ physics (server ilə eyni) ------------------ */
 const TILE = 32.0, PW = 20.0, PH = 28.0;
@@ -147,17 +173,32 @@ async function inflateWorld(u8) {
   const buf = new Uint8Array(await new Response(stream).arrayBuffer());
   const w = buf[0] | (buf[1] << 8), h = buf[2] | (buf[3] << 8);
   const area = w * h;
-  // v2: [w][h][layerCount=3][fg][bg][overlay]
-  if (buf.length === 5 + 3 * area && buf[4] === 3) {
-    return new GameWorld(w, h, [
+  // v3: [w][h][3][fg][bg][overlay][u16 n]{[u16 tx][u16 ty][u16 item][u32 planted][u32 harvest]}
+  if (buf[4] === 3 && buf.length >= 5 + 3 * area) {
+    const layers = [
       buf.slice(5, 5 + area),
       buf.slice(5 + area, 5 + 2 * area),
       buf.slice(5 + 2 * area, 5 + 3 * area),
-    ]);
+    ];
+    const world = new GameWorld(w, h, layers);
+    const plants = [];
+    let o = 5 + 3 * area;
+    if (buf.length >= o + 2) {
+      const n = buf[o] | (buf[o + 1] << 8); o += 2;
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      for (let i = 0; i < n && o + 14 <= buf.length; i++, o += 14) {
+        plants.push({
+          tx: dv.getUint16(o, true), ty: dv.getUint16(o + 2, true),
+          item: dv.getUint16(o + 4, true),
+          plantedAt: dv.getUint32(o + 6, true), harvestAt: dv.getUint32(o + 10, true),
+        });
+      }
+    }
+    return { world, plants };
   }
   // v1 (Part 1): [w][h][fg] — miqrasiya: köhnə tile-lar FG olur
   if (buf.length === 4 + area) {
-    return new GameWorld(w, h, [buf.slice(4), new Uint8Array(area), new Uint8Array(area)]);
+    return { world: new GameWorld(w, h, [buf.slice(4), new Uint8Array(area), new Uint8Array(area)]), plants: [] };
   }
   throw new Error("dünya blob formatı tanınmadı (" + buf.length + " bayt, " + w + "x" + h + ")");
 }
@@ -180,6 +221,13 @@ const S = {
 
   // drops (id -> {x,y,item,count,lastSeen})
   drops: new Map(),
+
+  // bitkilər (Part 3): "tx,ty" -> {item, plantedAt, harvestAt} (server saniyəsi)
+  plants: new Map(),
+  clockOff: 0,            // serverNow = Date.now()/1000 - clockOff
+  invSlots: [],           // slotlu inventar [{item,count}]
+  maxSlots: 16,
+  fx: [],                 // vizual effektlər {x,y,t,kind}
 
   // inventar (itemID -> count) + hotbar
   inv: new Map(),
@@ -301,6 +349,7 @@ async function handlePacket(u8) {
       S.pending = []; S.seq = 0; S.corrections = 0; S.remotes.clear();
       S.dmg.clear(); S.pendingBreak.clear(); S.drops.clear();
       S.inv = new Map(); S.hotbar = []; S.hotSel = 0;
+      S.plants.clear(); S.invSlots = []; S.fx = [];
 
       localStorage.setItem("gt_token", S.token);
       localStorage.setItem("gt_username", S.username);
@@ -322,7 +371,10 @@ async function handlePacket(u8) {
       const r = new R(u8); r.u8();
       const name = r.str(32); const w = r.u16(), h = r.u16();
       try {
-        S.world = await inflateWorld(r.rest());
+        const res = await inflateWorld(r.rest());
+        S.world = res.world;
+        S.plants.clear();
+        for (const p of res.plants) S.plants.set(p.tx + "," + p.ty, p);
         if (!S.running) { S.running = true; requestAnimationFrame(loop); }
       } catch (e) { netBanner("dünya açıla bilmədi: " + e.message, true); }
       break;
@@ -350,7 +402,7 @@ async function handlePacket(u8) {
     }
     case S2C.DROP_SPAWN: {
       const r = new R(u8); r.u8();
-      const id = r.u32(), item = r.u8(), count = r.u8(), x = r.i16(), y = r.i16();
+      const id = r.u32(), item = r.u16(), count = r.u8(), x = r.i16(), y = r.i16();
       S.drops.set(id, { x, y, item, count, lastSeen: performance.now() });
       break;
     }
@@ -361,13 +413,46 @@ async function handlePacket(u8) {
     }
     case S2C.INVENTORY: {
       const r = new R(u8); r.u8();
-      const n = r.u8();
+      const slotCount = r.u8(), n = r.u8();
+      S.maxSlots = slotCount || S_ITEMS.maxSlots;
       S.inv = new Map();
+      S.invSlots = [];
       for (let i = 0; i < n; i++) {
-        const item = r.u8(), count = r.u16();
-        S.inv.set(item, count);
+        const item = r.u16(), count = r.u16();
+        S.invSlots.push({ item, count });
+        S.inv.set(item, (S.inv.get(item) || 0) + count);
       }
+      while (S.invSlots.length < S.maxSlots) S.invSlots.push(null);
       rebuildHotbar();
+      renderInvPanel();
+      break;
+    }
+    case S2C.PLANT: {
+      const r = new R(u8); r.u8();
+      const tx = r.u16(), ty = r.u16(), item = r.u16();
+      const nowSec = r.u32(), harvestSec = r.u32(), flags = r.u8();
+      // saat fərqi (server autoritet vaxtı ilə sync)
+      S.clockOff = Date.now() / 1000 - nowSec;
+      const key = tx + "," + ty;
+      if (item === 0) {
+        S.plants.delete(key);
+        if (flags & PLANT_FLAG.HARVEST) spawnFx(tx * TILE + 16, ty * TILE + 16, "harvest");
+      } else {
+        const prev = S.plants.get(key);
+        if (prev && prev.item === item) {
+          // eyni bitki (join sync): blob-dakı plantedAt saxlanılır
+          prev.harvestAt = harvestSec;
+        } else {
+          S.plants.set(key, { tx, ty, item, plantedAt: nowSec, harvestAt: harvestSec });
+          if (flags & PLANT_FLAG.SPLICE) spawnFx(tx * TILE + 16, ty * TILE + 16, "splice");
+        }
+      }
+      break;
+    }
+    case S2C.NOTIFY: {
+      const r = new R(u8); r.u8();
+      const code = r.u8();
+      showNotify(code);
       break;
     }
     case S2C.EFFECT: {
@@ -417,8 +502,10 @@ function handleSnapshot(u8) {
   for (let i = 0; i < n; i++) {
     const id = r.u32(), x = r.i16(), y = r.i16(), state = r.u8(), extra = r.u8();
     if (state & 0x80) {
-      // drop entity: extra = itemID
-      S.drops.set(id, { x, y, item: extra, count: (S.drops.get(id) || {}).count || 1, lastSeen: now });
+      // v3 drop entity: item DropSpawn-dan gəlir, snapshot yalnız mövqe daşıyır
+      const prev = S.drops.get(id);
+      if (prev) { prev.x = x; prev.y = y; prev.lastSeen = now; }
+      else S.drops.set(id, { x, y, item: 0, count: 1, lastSeen: now });
     } else {
       let ent = S.remotes.get(id);
       if (!ent) { ent = { buf: [] }; S.remotes.set(id, ent); }
@@ -432,6 +519,40 @@ function handleSnapshot(u8) {
   }
   for (const [id, d] of S.drops) {
     if (now - d.lastSeen > 3000) S.drops.delete(id);
+  }
+}
+
+/* ------------------------- notify / toast / fx ---------------------------- */
+const NOTIFY_MSG = {
+  [NOTIFY.INV_FULL]: ["Inventar doludur — item yerində qaldı!", "warn"],
+  [NOTIFY.NO_MIX]: ["Bu toxumlar qarışmır!", "warn"],
+  [NOTIFY.GROWING]: ["Burada artıq toxum böyüyür", "info"],
+  [NOTIFY.NO_GROUND]: ["Buranın altında qatı torpaq yoxdur", "info"],
+  [NOTIFY.PLANTED]: ["Toxum əkildi 🌱", "ok"],
+  [NOTIFY.SPLICED]: ["Calaq uğurlu! Yeni toxum böyüyür ✨", "ok"],
+  [NOTIFY.HARVESTED]: ["Ağac yığıldı! 🍎", "ok"],
+};
+
+function showNotify(code) {
+  const m = NOTIFY_MSG[code];
+  if (m) toast(m[0], m[1]);
+}
+
+function toast(msg, kind) {
+  const box = $("toasts");
+  if (!box) return;
+  const el = document.createElement("div");
+  el.className = "toast " + (kind || "info");
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => { el.classList.add("out"); setTimeout(() => el.remove(), 350); }, 2400);
+  while (box.children.length > 5) box.firstChild.remove();
+}
+
+function spawnFx(x, y, kind) {
+  for (let i = 0; i < 14; i++) {
+    const a = Math.random() * Math.PI * 2, sp = 40 + Math.random() * 90;
+    S.fx.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 40, t: performance.now(), kind });
   }
 }
 
@@ -471,6 +592,16 @@ function inReach(tx, ty) {
 
 function punchTile(tx, ty) {
   if (!S.world || !S.running) return;
+  // --- bitki yolu (Part 3): xanada bitki varsa ona vur (böyümüşsə anında
+  // yığılır, böyüməmişsə toxum geri düşür — qərar tam serverdədir)
+  if (S.plants.has(tx + "," + ty)) {
+    const nowMs = performance.now();
+    if (nowMs - lastPunchSent < 210) return;
+    if (!inReach(tx, ty) && !S.hacks.punch) return;
+    lastPunchSent = nowMs;
+    send(new W(C2S.PUNCH).u32(S.sessionID).u32(++S.seq).u16(tx).u16(ty).u8(LAYER.FG).pkt());
+    return;
+  }
   // layer seçimi: FG-də qırılabilən blok varsa ona vur, yoxsa BG divarına
   let layer = LAYER.FG;
   let id = S.world.tile(LAYER.FG, tx, ty);
@@ -511,24 +642,41 @@ function placeTile(tx, ty) {
   if (!S.world || !S.running) return;
   const item = S.hotbar[S.hotSel];
   if (!item) return;
-  const def = blockDef(item);
-  const layer = item === 7 ? LAYER.BG : LAYER.FG;      // divar → bg, qatı → fg
-  if (S.world.tile(layer, tx, ty) !== 0) return;       // dolu xana
+  const def = itemDef(item);
+  const isSeed = def.type === "seed";
+  const layer = isSeed ? LAYER.FG : (def.layer === 1 ? LAYER.BG : LAYER.FG);
+
+  // toxum: boş FG + altında qatı blok (klient tərəfi ön-yoxlama; son söz
+  // serverdədir — rədd olsa Notify gəlir, toxum inventarda qalır)
+  if (isSeed) {
+    if (S.plants.has(tx + "," + ty)) {
+      // calaq cəhdi: server qərar verəcək (mix / already growing)
+    } else {
+      if (S.world.tile(LAYER.FG, tx, ty) !== 0) return;
+      if (!S.world.solidAt(tx, ty + 1)) { toast("Buranın altında qatı torpaq yoxdur", "warn"); return; }
+    }
+  } else {
+    if (S.world.tile(layer, tx, ty) !== 0) return;     // dolu xana
+    if (S.plants.has(tx + "," + ty)) return;           // bitki var
+  }
   if (!inReach(tx, ty) && !S.hacks.punch) return;      // reach (5×5)
 
   const nowMs = performance.now();
   if (nowMs - lastPlaceSent < 210) return;
   lastPlaceSent = nowMs;
 
-  send(new W(C2S.PLACE).u32(S.sessionID).u32(++S.seq).u16(tx).u16(ty).u8(layer).u8(item).pkt());
-  // yüngül prediction: bloku dərhal göstər; server rədd etsə geri qayıdacaq
-  S.world.setTile(layer, tx, ty, item);
+  send(new W(C2S.PLACE).u32(S.sessionID).u32(++S.seq).u16(tx).u16(ty).u8(layer).u16(item).pkt());
+  if (!isSeed) {
+    // yüngül prediction: bloku dərhal göstər; server rədd etsə geri qayıdacaq
+    S.world.setTile(layer, tx, ty, item);
+  }
+  // toxum üçün prediction YOXDUR — PlantUpdate paketi gələndə görünəcək
 }
 
 function dropSelectedItem() {
   const item = S.hotbar[S.hotSel];
   if (!item) return;
-  send(new W(C2S.DROP_ITEM).u32(S.sessionID).u32(++S.seq).u8(item).u8(1).pkt());
+  send(new W(C2S.DROP_ITEM).u32(S.sessionID).u32(++S.seq).u16(item).u8(1).pkt());
   // sayın azalmasını serverin Inventory paketi təsdiqləyir
 }
 
@@ -541,6 +689,25 @@ function rebuildHotbar() {
   renderHotbar();
 }
 
+/* ---------------- inventar pəncərəsi (Part 3 TDD §2) ---------------------- */
+function renderInvPanel() {
+  const el = $("invPanel");
+  if (!el) return;
+  let html = `<div class="inv-title">İNVENTAR <span class="inv-sub">${S.invSlots.filter(x => x).length}/${S.maxSlots} slot</span></div><div class="inv-grid">`;
+  for (let i = 0; i < S.maxSlots; i++) {
+    const slot = S.invSlots[i];
+    if (!slot) { html += `<div class="inv-slot empty"></div>`; continue; }
+    const def = itemDef(slot.item);
+    const kind = def.type === "seed" ? "seed" : (def.type === "currency" ? "gem" : "block");
+    html += `<div class="inv-slot${S.hotbar[S.hotSel] === slot.item ? " sel" : ""}" data-item="${slot.item}" title="${def.name} (rarity ${def.rarity || 1})">
+      <span class="swatch ${kind}" style="background:${def.fill || "#888"};border-color:${def.edge || "#555"}"></span>
+      <span class="cnt">${slot.count > 1 ? slot.count : ""}</span>
+    </div>`;
+  }
+  html += `</div><div class="inv-note">klik: seç · Q: at · sağ klik: qoy/ək</div>`;
+  el.innerHTML = html;
+}
+
 function selectHotbar(i) {
   if (i >= 0 && i < S.hotbar.length) { S.hotSel = i; renderHotbar(); }
 }
@@ -551,10 +718,11 @@ function renderHotbar() {
   let html = "";
   for (let i = 0; i < S.hotbar.length; i++) {
     const item = S.hotbar[i];
-    const def = blockDef(item);
+    const def = itemDef(item);
     const count = S.inv.get(item) || 0;
-    html += `<div class="slot${i === S.hotSel ? " sel" : ""}" data-i="${i}">
-      <span class="swatch" style="background:${def.fill};border-color:${def.edge}"></span>
+    const kind = def.type === "seed" ? "seed" : (def.type === "currency" ? "gem" : "block");
+    html += `<div class="slot${i === S.hotSel ? " sel" : ""}" data-i="${i}" title="${def.name}">
+      <span class="swatch ${kind}" style="background:${def.fill || "#888"};border-color:${def.edge || "#555"}"></span>
       <span class="cnt">${count > 1 ? count : ""}</span>
       <span class="num">${i + 1}</span>
     </div>`;
@@ -729,6 +897,12 @@ function draw(now) {
     }
   }
 
+  // 4.5) bitkilər (Part 3): 4 mərhələ — klient (now-planted)/(harvest-planted) hesablayır
+  drawPlants(now);
+
+  // 4.6) calaq/harvest effektləri
+  drawFx(now);
+
   // 5) rollback flash (qırmızı)
   for (const [key, t] of flashes) {
     if (now - t > 350) { flashes.delete(key); continue; }
@@ -738,16 +912,34 @@ function draw(now) {
     ctx.fillRect(tx * TILE, ty * TILE, TILE, TILE);
   }
 
-  // 6) drop-lar: mini blok + say
+  // 6) drop-lar: mini blok/toxum/gems + say
   for (const [, d] of S.drops) {
-    const def = blockDef(d.item);
+    const def = itemDef(d.item);
     const bob = Math.sin(now / 300 + d.x * 0.05) * 2;
     const sz = 16;
-    ctx.fillStyle = def.fill;
-    ctx.fillRect(d.x - sz / 2, d.y - sz / 2 + bob, sz, sz);
-    ctx.strokeStyle = "rgba(0,0,0,0.8)";
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(d.x - sz / 2, d.y - sz / 2 + bob, sz, sz);
+    if (def.type === "currency") {
+      // gems: romb
+      const cy2 = d.y - sz / 2 + bob + sz / 2;
+      ctx.fillStyle = def.fill || "#7ef0c0";
+      ctx.beginPath();
+      ctx.moveTo(d.x, cy2 - sz / 2); ctx.lineTo(d.x + sz / 2, cy2);
+      ctx.lineTo(d.x, cy2 + sz / 2); ctx.lineTo(d.x - sz / 2, cy2);
+      ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = "rgba(0,0,0,0.8)"; ctx.lineWidth = 1.5; ctx.stroke();
+    } else if (def.type === "seed") {
+      // toxum: kiçik dairə
+      ctx.fillStyle = def.fill || "#a97e4b";
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y + bob, sz / 2.6, sz / 3.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "rgba(0,0,0,0.8)"; ctx.lineWidth = 1.5; ctx.stroke();
+    } else {
+      ctx.fillStyle = def.fill || "#ff00ff";
+      ctx.fillRect(d.x - sz / 2, d.y - sz / 2 + bob, sz, sz);
+      ctx.strokeStyle = "rgba(0,0,0,0.8)";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(d.x - sz / 2, d.y - sz / 2 + bob, sz, sz);
+    }
     if (d.count > 1) {
       ctx.font = "700 10px ui-monospace, monospace";
       ctx.textAlign = "center";
@@ -789,6 +981,84 @@ function draw(now) {
     ctx.strokeStyle = "rgba(11,98,214,0.25)";
     ctx.lineWidth = 2;
     ctx.strokeRect(cx + (ptx - 2) * TILE, cy + (pty - 2) * TILE, 5 * TILE, 5 * TILE);
+  }
+}
+
+/* ---------------- bitki render (Part 3): 4 mərhələ -------------------------- */
+function serverNowSec() { return Date.now() / 1000 - S.clockOff; }
+
+function drawPlants(now) {
+  const sn = serverNowSec();
+  for (const [, p] of S.plants) {
+    const px = p.tx * TILE, py = p.ty * TILE;
+    const def = itemDef(p.item);
+    const total = Math.max(1, p.harvestAt - p.plantedAt);
+    const prog = Math.max(0, Math.min(1, (sn - p.plantedAt) / total));
+    const stage = prog >= 1 ? 3 : prog >= 0.5 ? 2 : prog >= 0.25 ? 1 : 0;
+    const leaf = def.fill || "#4caf50";
+    ctx.save();
+    // torpaq ləkəsi
+    ctx.fillStyle = "rgba(90,60,30,0.55)";
+    ctx.beginPath(); ctx.ellipse(px + 16, py + 28, 11, 4, 0, 0, Math.PI * 2); ctx.fill();
+    if (stage === 0) {
+      // mərhələ 1: toxum torpaqda
+      ctx.fillStyle = def.edge || "#7a5a30";
+      ctx.beginPath(); ctx.ellipse(px + 16, py + 25, 5, 6.5, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = "rgba(0,0,0,0.6)"; ctx.lineWidth = 1.2; ctx.stroke();
+    } else if (stage === 1) {
+      // mərhələ 2: cücərti
+      ctx.strokeStyle = leaf; ctx.lineWidth = 3; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(px + 16, py + 27); ctx.quadraticCurveTo(px + 16, py + 18, px + 16, py + 12); ctx.stroke();
+      ctx.fillStyle = leaf;
+      ctx.beginPath(); ctx.ellipse(px + 10, py + 13, 5, 3, -0.6, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(px + 22, py + 13, 5, 3, 0.6, 0, Math.PI * 2); ctx.fill();
+    } else if (stage === 2) {
+      // mərhələ 3: orta kol
+      ctx.fillStyle = "#6d4620"; ctx.fillRect(px + 14, py + 12, 4, 16);
+      ctx.fillStyle = leaf;
+      ctx.beginPath(); ctx.arc(px + 16, py + 10, 9, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = shade(leaf.startsWith("#") ? leaf : "#4caf50", -25);
+      ctx.beginPath(); ctx.arc(px + 10, py + 14, 6, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(px + 22, py + 14, 6, 0, Math.PI * 2); ctx.fill();
+    } else {
+      // mərhələ 4: barlı ağac (hazır!) + parıltı
+      const glow = 0.5 + 0.5 * Math.sin(now / 350);
+      ctx.fillStyle = "#6d4620"; ctx.fillRect(px + 13, py + 8, 6, 20);
+      ctx.fillStyle = leaf;
+      ctx.beginPath(); ctx.arc(px + 16, py + 7, 11, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(px + 8, py + 13, 7, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(px + 24, py + 13, 7, 0, Math.PI * 2); ctx.fill();
+      // meyvələr (böyüdüyü blokun rəngi)
+      const fruit = itemDef(def.grows_item || 0);
+      if (fruit && fruit.fill) {
+        ctx.fillStyle = fruit.fill;
+        ctx.beginPath(); ctx.arc(px + 11, py + 8, 3, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(px + 21, py + 6, 3, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(px + 16, py + 13, 3, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.strokeStyle = `rgba(255,235,120,${(0.25 + 0.35 * glow).toFixed(3)})`;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(px + 1.5, py + 1.5, TILE - 3, TILE - 3);
+    }
+    // progress bar (kiçik)
+    ctx.fillStyle = "rgba(0,0,0,0.45)";
+    ctx.fillRect(px + 4, py + 1, 24, 3);
+    ctx.fillStyle = prog >= 1 ? "#ffd75e" : "#7ec97e";
+    ctx.fillRect(px + 4, py + 1, Math.round(24 * prog), 3);
+    ctx.restore();
+  }
+}
+
+function drawFx(now) {
+  for (let i = S.fx.length - 1; i >= 0; i--) {
+    const f = S.fx[i];
+    const age = (now - f.t) / 700;
+    if (age >= 1) { S.fx.splice(i, 1); continue; }
+    const x = f.x + f.vx * age, y = f.y + f.vy * age + 260 * age * age;
+    ctx.fillStyle = f.kind === "splice"
+      ? `rgba(120,220,255,${(1 - age).toFixed(3)})`
+      : `rgba(255,210,80,${(1 - age).toFixed(3)})`;
+    ctx.fillRect(x - 2, y - 2, 4, 4);
   }
 }
 
@@ -882,6 +1152,8 @@ async function updateHUD() {
   $("hOnline").textContent = String(S.online || "-");
   $("hCorr").textContent = S.corrections;
   $("hDrops").textContent = String(S.drops.size);
+  $("hPlants").textContent = String(S.plants.size);
+  $("hGems").textContent = String(S.inv.get(10) || 0);
   const t = S.trafficWin.length ? S.trafficWin : [0, 0];
   $("hTraffic").textContent = `↑${t[0]}/s ↓${t[1]}/s`;
 
@@ -909,6 +1181,9 @@ addEventListener("keydown", (e) => {
   if (k >= "1" && k <= "9") selectHotbar(Number(k) - 1);
   // Q = seçili itemi at
   if (k === "q" && !e.repeat) dropSelectedItem();
+  // I / E = inventar pəncərəsi
+  if ((k === "i" || k === "e") && !e.repeat) toggleInvPanel();
+  if (k === "escape") $("invPanel").classList.add("hidden");
   S.keys[k] = true;
 });
 addEventListener("keyup", (e) => { S.keys[e.key.toLowerCase()] = false; });
@@ -941,6 +1216,20 @@ $("hotbar").addEventListener("click", (e) => {
   const slot = e.target.closest(".slot");
   if (slot && slot.dataset.i !== undefined) selectHotbar(Number(slot.dataset.i));
 });
+
+function toggleInvPanel() {
+  $("invPanel").classList.toggle("hidden");
+  renderInvPanel();
+}
+
+$("invPanel").addEventListener("click", (e) => {
+  const slot = e.target.closest(".inv-slot");
+  if (!slot || !slot.dataset.item) return;
+  const item = Number(slot.dataset.item);
+  const idx = S.hotbar.indexOf(item);
+  if (idx >= 0) { S.hotSel = idx; renderHotbar(); renderInvPanel(); }
+});
+$("invPanel").addEventListener("mousedown", (e) => e.stopPropagation());
 $("hotbar").addEventListener("mousedown", (e) => e.stopPropagation());
 
 $("hackSpeed").addEventListener("change", (e) => {
@@ -963,8 +1252,9 @@ document.addEventListener("visibilitychange", () => {
 
 /* ------------------------------ boot -------------------------------------- */
 (async function boot() {
+  await loadItemDB();   // item DB xarici konfiqdən (TDD §1)
   $("storageInfo").textContent =
-    `HWID: ${S.hwid}  ·  protokol v2 (binary)  ·  transport: WebSocket`;
+    `HWID: ${S.hwid}  ·  protokol v3 (binary)  ·  transport: WebSocket  ·  item DB: ${S_ITEMS.items.size}`;
 
   renderHotbar();
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"math/rand"
+	"os"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -33,6 +35,7 @@ type Options struct {
 	SaveInterval  time.Duration
 	UnloadAfter   time.Duration
 	AOIRadius     float64 // pixels
+	ItemsFile     string  // item DB JSON (boş = kod daxilindəki standart baza)
 }
 
 // Drop physics/lifecycle constants (TDD Part 2 §4).
@@ -60,6 +63,8 @@ type Manager struct {
 	opts  Options
 	store store.Worlds
 	inv   store.Inventory // may be nil (RAM-only inventories)
+	db    *ItemDB         // item database (TDD Part 3 §1)
+	rng   *rand.Rand      // server-side RNG (TDD Part 3 §5, anti-manipulation)
 	log   *slog.Logger
 
 	mu    sync.RWMutex
@@ -77,6 +82,9 @@ type Manager struct {
 	placesAccepted atomic.Int64
 	placesRejected atomic.Int64
 	punchesRejected atomic.Int64
+	plantsPlanted  atomic.Int64
+	plantsSpliced  atomic.Int64
+	plantsHarvested atomic.Int64
 }
 
 // NewManager creates the world manager.
@@ -90,7 +98,28 @@ func NewManager(st store.Worlds, inv store.Inventory, log *slog.Logger, opts Opt
 	if opts.AOIRadius <= 0 {
 		opts.AOIRadius = 48 * TileSize
 	}
-	return &Manager{opts: opts, store: st, inv: inv, log: log, rooms: map[string]*Room{}}
+	db := DefaultItemDB()
+	if opts.ItemsFile != "" {
+		if loaded, err := LoadItemDBFile(opts.ItemsFile); err != nil {
+			log.Warn("items faylı yüklənə bilmədi, standart baza istifadə olunur",
+				"file", opts.ItemsFile, "err", err)
+		} else {
+			db = loaded
+			log.Info("item database yükləndi", "file", opts.ItemsFile,
+				"items", len(db.items), "splices", len(db.splices), "slots", db.MaxSlots())
+		}
+	}
+	return &Manager{opts: opts, store: st, inv: inv, db: db, log: log,
+		rng:   rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(os.Getpid()))),
+		rooms: map[string]*Room{}}
+}
+
+// ItemDB returns the loaded item database (for /items.json serving).
+func (m *Manager) ItemDB() *ItemDB { return m.db }
+
+// PlantStats reports plant lifecycle counters.
+func (m *Manager) PlantStats() (planted, spliced, harvested int64) {
+	return m.plantsPlanted.Load(), m.plantsSpliced.Load(), m.plantsHarvested.Load()
 }
 
 // RoomInfo is a point-in-time copy of room status for observability.
@@ -250,12 +279,12 @@ func (m *Manager) loadWorld(name string) (*World, error) {
 		return nil, err
 	}
 	if !found {
-		return NewDefaultWorld(name), nil
+		return NewDefaultWorld(name, m.db), nil
 	}
-	world, err := DecodeBlob(name, rec.Data)
+	world, err := DecodeBlob(name, rec.Data, m.db)
 	if err != nil {
 		m.log.Error("world blob corrupt, regenerating", "world", name, "err", err)
-		return NewDefaultWorld(name), nil
+		return NewDefaultWorld(name, m.db), nil
 	}
 	world.Revision = rec.Revision
 	world.EnsureDoor()
@@ -305,7 +334,7 @@ type playerEnt struct {
 	lastPunch time.Time
 	lastPlace time.Time
 
-	inv      map[byte]uint16 // itemID -> count (actor-owned)
+	inv      *Inventory // slotlu inventar (actor-owned, atomik əməliyyatlar)
 	invDirty bool
 	invFound bool // had a persisted inventory
 
@@ -315,11 +344,14 @@ type playerEnt struct {
 
 type dropEnt struct {
 	id    uint32
-	item  byte
+	item  uint16
 	count uint16
 	x, y  float64
 	vx, vy float64
 	spawnedAt time.Time
+	// noFitUntil: inventarı dolu oyunçu üçün pickup backoff —
+	// hər tick yenidən cəhd edib "Inventory Full" spam etməmək üçün.
+	noFitUntil time.Time
 }
 
 type dmgEntry struct {
@@ -532,24 +564,40 @@ func (r *Room) join(sess SessionRef) {
 		r.log.Error("world blob encode failed", "err", err)
 	}
 
-	// inventory: load from the store, or grant the starter kit
-	pl.inv = map[byte]uint16{}
+	// inventory: load from the store (v3 slotlu format; köhnə map formatı
+	// da miqrasiya ilə oxunur), ya da starter kit ver
+	pl.inv = NewInventory(r.mgr.db.MaxSlots())
 	if r.mgr.inv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		inv, err := r.mgr.inv.LoadInventory(ctx, sess.UserID())
+		raw, err := r.mgr.inv.LoadInventory(ctx, sess.UserID())
 		cancel()
 		if err != nil {
 			r.log.Warn("inventory load failed", "err", err, "user", pl.name)
-		} else if inv != nil {
-			pl.inv = inv
-			pl.invFound = true
+		} else if raw != "" {
+			if saved, err := DecodeInventoryJSON(raw); err != nil {
+				r.log.Warn("inventory JSON corrupt, starter kit verilir", "err", err, "user", pl.name)
+			} else if saved != nil {
+				saved.cap = r.mgr.db.MaxSlots()
+				pl.inv = saved
+				pl.invFound = true
+			}
 		}
 	}
-	if len(pl.inv) == 0 && !pl.invFound {
-		pl.inv = StarterKit()
+	if pl.inv.Empty() && !pl.invFound {
+		for id, count := range r.mgr.db.StarterKit() {
+			pl.inv.AddItem(r.mgr.db, id, count)
+		}
 		pl.invDirty = true
 	}
 	r.sendInventory(sess, pl)
+
+	// mövcud bitkilər (TDD Part 3 §3): klient böyümə mərhələsini
+	// timestamp-lardan ÖZÜ hesablayır — serverdə taymer yoxdur
+	now := time.Now()
+	for key, plant := range r.world.Plants {
+		x, y := key%r.world.W, key/r.world.W
+		sess.Send(plantPacket(x, y, plant, now, 0))
+	}
 
 	// existing floating items
 	for _, d := range r.drops {
@@ -618,8 +666,7 @@ func (r *Room) hazardCheck(id uint32, pl *playerEnt, now time.Time) {
 	ty1 := int((pl.state.Y + hh) / TileSize)
 	for ty := ty0; ty <= ty1; ty++ {
 		for tx := tx0; tx <= tx1; tx++ {
-			def, ok := Blocks[r.world.Tile(tx, ty)]
-			if ok && def.Hazard {
+			if r.mgr.db.TileHazard(r.world.Tile(tx, ty)) {
 				pl.lastHazard = now
 				// knockback: server-side impulse away from the hazard
 				pl.state.VY = hazardKnockback
@@ -697,6 +744,11 @@ func (r *Room) simulateDrops() {
 	}
 
 	for id, d := range r.drops {
+		// sonuncu pickup uğursuzdursa (inventar dolu) müvəqqəti keç —
+		// item yerində qalır, oyunçu xəbərdarlığı təkrar-təkrar gəlmir
+		if now.Before(d.noFitUntil) {
+			continue
+		}
 		// --- magnet: the closest player within MagnetRadius pulls the item ---
 		var bestID uint32
 		var bestX, bestY, bestDist float64
@@ -798,20 +850,37 @@ func (r *Room) pickup(playerID, dropID uint32, d *dropEnt) {
 		return
 	}
 	if pl.inv == nil {
-		pl.inv = map[byte]uint16{}
+		pl.inv = NewInventory(r.mgr.db.MaxSlots())
 	}
-	pl.inv[d.item] += d.count
+	// ATOMİK əlavə: nə qədər yer varsa o qədər girir (TDD §2 overflow).
+	added, leftover := pl.inv.AddItem(r.mgr.db, d.item, d.count)
+	if added == 0 {
+		// inventar DOLUDUR: item yerində qalır, oyunçuya xəbərdarlıq gedir
+		d.noFitUntil = time.Now().Add(3 * time.Second)
+		if sess := r.sessions[playerID]; sess != nil {
+			sess.Send(protocol.Notify{Code: protocol.NotifyInvFull}.Encode())
+		}
+		return
+	}
 	pl.invDirty = true
-
-	r.broadcastDropRemove(dropID)
-	delete(r.drops, dropID)
+	if leftover > 0 {
+		// bir hissəsi yerləşdi, qalan hissə YERDƏ qalır
+		d.count = leftover
+		d.noFitUntil = time.Now().Add(3 * time.Second)
+		if sess := r.sessions[playerID]; sess != nil {
+			sess.Send(protocol.Notify{Code: protocol.NotifyInvFull}.Encode())
+		}
+	} else {
+		r.broadcastDropRemove(dropID)
+		delete(r.drops, dropID)
+	}
 	r.mgr.dropsPicked.Add(1)
 	sess := r.sessions[playerID]
 	if sess != nil {
 		r.sendInventory(sess, pl)
 	}
-	r.log.Debug("item picked up", "user", pl.name, "item", BlockName(d.item),
-		"count", d.count, "drop", dropID)
+	r.log.Debug("item picked up", "user", pl.name, "item", r.mgr.db.ItemName(d.item),
+		"count", added, "drop", dropID)
 }
 
 func (r *Room) broadcastDropRemove(dropID uint32) {
@@ -863,12 +932,25 @@ func (r *Room) punch(sess SessionRef, p protocol.Punch) {
 	if layer >= LayerCount {
 		return
 	}
+	// --- TDD Part 3 §5: bu xanada AĞAC varsa → harvest yolu ---
+	// (bitkilər fg məkanında yaşayır; tam böyüübüsə ANINDA qırılır)
+	if plant := r.world.PlantAt(tx, ty); plant != nil && layer == LayerFG {
+		if !inReach(pl.state.X, pl.state.Y, tx, ty) {
+			pl.lastPunch = now
+			r.mgr.punchesRejected.Add(1)
+			return
+		}
+		pl.lastPunch = now
+		r.harvest(sess, pl, tx, ty, plant)
+		return
+	}
+
 	block := r.world.LayerTile(layer, tx, ty)
-	def, known := Blocks[block]
+	hits := r.mgr.db.TileHits(block)
 
 	// reach + breakability: any violation → reject with the current tile
 	// so the client's prediction rolls back (the block "reappears")
-	if !inReach(pl.state.X, pl.state.Y, tx, ty) || !known || def.Hits <= 0 {
+	if !inReach(pl.state.X, pl.state.Y, tx, ty) || !r.mgr.db.TileKnown(block) || hits <= 0 {
 		pl.lastPunch = now
 		r.mgr.punchesRejected.Add(1)
 		sess.Send(protocol.BlockUpdate{TileX: p.TileX, TileY: p.TileY, Layer: layer, BlockID: block}.Encode())
@@ -884,7 +966,7 @@ func (r *Room) punch(sess SessionRef, p protocol.Punch) {
 	entry.hits++
 	entry.lastHit = now
 
-	if entry.hits >= def.Hits {
+	if entry.hits >= hits {
 		// --- break ---
 		delete(r.damage, key)
 		r.world.SetLayerTile(layer, tx, ty, BlockAir)
@@ -897,15 +979,15 @@ func (r *Room) punch(sess SessionRef, p protocol.Punch) {
 		}
 
 		// --- spawn the floating item ---
-		if def.DropSelf {
-			r.spawnDrop(block /* item id == block id */, 1,
+		if r.mgr.db.TileDropSelf(block) {
+			r.spawnDrop(uint16(block) /* item id == block id */, 1,
 				float64(tx)*TileSize+TileSize/2, float64(ty)*TileSize+TileSize/2-2)
 		}
 		r.log.Debug("block broken", "by", pl.name, "tx", tx, "ty", ty, "layer", layer)
 	} else {
 		// --- partial damage: broadcast crack state ---
 		r.damage[key] = entry
-		dmg := byte(entry.hits * 100 / def.Hits)
+		dmg := byte(entry.hits * 100 / hits)
 		td := protocol.TileDamage{TileX: p.TileX, TileY: p.TileY, Layer: layer, Damage: dmg}.Encode()
 		for _, s := range r.sessions {
 			s.Send(td)
@@ -913,8 +995,210 @@ func (r *Room) punch(sess SessionRef, p protocol.Punch) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Plants: əkmə, calaq, harvest (TDD Part 3 §3-§5)
+// ---------------------------------------------------------------------------
+
+// plantPacket builds the S2CPlantUpdate for a plant state.
+func plantPacket(tx, ty int, p *Plant, now time.Time, flags byte) []byte {
+	return protocol.PlantUpdate{
+		TileX:      uint16(tx),
+		TileY:      uint16(ty),
+		ItemID:     p.Item,
+		NowSec:     uint32(now.Unix()),
+		HarvestSec: uint32(p.HarvestAt.Unix()),
+		Flags:      flags,
+	}.Encode()
+}
+
+// plantRemovedPacket builds the removal S2CPlantUpdate (ItemID = 0).
+func plantRemovedPacket(tx, ty int, now time.Time, flags byte) []byte {
+	return protocol.PlantUpdate{
+		TileX:  uint16(tx),
+		TileY:  uint16(ty),
+		ItemID: 0,
+		NowSec: uint32(now.Unix()),
+		Flags:  flags,
+	}.Encode()
+}
+
+// notify sends a toast notification to one session.
+func notify(sess SessionRef, code byte) {
+	if sess != nil {
+		sess.Send(protocol.Notify{Code: code}.Encode())
+	}
+}
+
+// plantOrSplice handles a seed placement (TDD Part 3 §3 + §4): boş xanaya
+// əkmə, ya da üzərində toxum olan xanada CALAQ.
+func (r *Room) plantOrSplice(sess SessionRef, pl *playerEnt, tx, ty int, seed uint16) {
+	now := time.Now()
+
+	// bu xanada artıq bitki var? → CALAQ YOXLAMASI (TDD §4)
+	if existing := r.world.PlantAt(tx, ty); existing != nil {
+		// tam böyümüş ağaca calaq olunmaz
+		if existing.Grown(now) {
+			notify(sess, protocol.NotifyAlreadyGrowing)
+			r.mgr.placesRejected.Add(1)
+			return
+		}
+		target := r.mgr.db.SpliceTarget(existing.Item, seed)
+		if target == 0 {
+			// birləşmirlər: ikinci toxum inventarda QALIR
+			notify(sess, protocol.NotifySeedsDontMix)
+			r.mgr.placesRejected.Add(1)
+			return
+		}
+		// atomik çıxarış: toxum inventardan silinir
+		if !pl.inv.RemoveItem(seed, 1) {
+			return
+		}
+		pl.invDirty = true
+		// mövcud toxum silinir, yerinə hədəf toxum əkilir (təzə taymerlə)
+		grow := time.Duration(r.mgr.db.GrowSeconds(target)) * time.Second
+		np := &Plant{Item: target, PlantedAt: now, HarvestAt: now.Add(grow)}
+		r.world.SetPlant(tx, ty, np)
+		r.dirty = true
+		r.mgr.placesAccepted.Add(1)
+		r.mgr.plantsSpliced.Add(1)
+
+		pkt := plantPacket(tx, ty, np, now, protocol.PlantFlagSplice)
+		for _, s := range r.sessions {
+			s.Send(pkt)
+		}
+		notify(sess, protocol.NotifySpliced)
+		r.sendInventory(sess, pl)
+		r.log.Info("seeds spliced", "by", pl.name,
+			"a", r.mgr.db.ItemName(existing.Item), "b", r.mgr.db.ItemName(seed),
+			"target", r.mgr.db.ItemName(target), "tx", tx, "ty", ty)
+		return
+	}
+
+	// --- yeni əkmə (TDD §3): fg boş, altında qatı blok, overlay boş ---
+	if r.world.Tile(tx, ty) != BlockAir {
+		notify(sess, protocol.NotifyNoGround)
+		r.mgr.placesRejected.Add(1)
+		return
+	}
+	if r.world.LayerTile(LayerOverlay, tx, ty) != BlockAir {
+		notify(sess, protocol.NotifyNoGround)
+		r.mgr.placesRejected.Add(1)
+		return
+	}
+	if !r.world.SolidAt(tx, ty+1) {
+		notify(sess, protocol.NotifyNoGround)
+		r.mgr.placesRejected.Add(1)
+		return
+	}
+
+	if !pl.inv.RemoveItem(seed, 1) {
+		return
+	}
+	pl.invDirty = true
+	grow := time.Duration(r.mgr.db.GrowSeconds(seed)) * time.Second
+	np := &Plant{Item: seed, PlantedAt: now, HarvestAt: now.Add(grow)}
+	r.world.SetPlant(tx, ty, np)
+	r.dirty = true
+	r.mgr.placesAccepted.Add(1)
+	r.mgr.plantsPlanted.Add(1)
+
+	pkt := plantPacket(tx, ty, np, now, 0)
+	for _, s := range r.sessions {
+		s.Send(pkt)
+	}
+	notify(sess, protocol.NotifyPlanted)
+	r.sendInventory(sess, pl)
+	r.log.Debug("seed planted", "by", pl.name, "seed", r.mgr.db.ItemName(seed), "tx", tx, "ty", ty)
+}
+
+// harvest breaks a plant (TDD Part 3 §5): tam böyüübüsə RNG drop-lar,
+// böyüməmişsə toxum geri qaytarılır.
+func (r *Room) harvest(sess SessionRef, pl *playerEnt, tx, ty int, plant *Plant) {
+	now := time.Now()
+	r.world.SetPlant(tx, ty, nil)
+	r.dirty = true
+
+	if !plant.Grown(now) {
+		// böyüməmiş ağac: toxum geri düşür (cəza yoxdur)
+		r.spawnDrop(plant.Item, 1,
+			float64(tx)*TileSize+TileSize/2, float64(ty)*TileSize+TileSize/2-2)
+		rm := plantRemovedPacket(tx, ty, now, 0)
+		for _, s := range r.sessions {
+			s.Send(rm)
+		}
+		return
+	}
+
+	// --- tam böyüb: RNG drop-ları (TDD §5, tamamilə server tərəfli) ---
+	drops := rollHarvest(r.mgr.db, plant.Item, r.mgr.rng)
+	for i := range drops {
+		// kiçik yatay paylanma ki, drop-lar üst-üstə düşməsin
+		offX := (i%2)*10 - 5
+		offY := (i/2)*8 - 4
+		r.spawnDrop(drops[i].item, drops[i].count,
+			float64(tx)*TileSize+TileSize/2+float64(offX),
+			float64(ty)*TileSize+TileSize/2+float64(offY)-4)
+	}
+	r.mgr.plantsHarvested.Add(1)
+
+	rm := plantRemovedPacket(tx, ty, now, protocol.PlantFlagHarvest)
+	for _, s := range r.sessions {
+		s.Send(rm)
+	}
+	notify(sess, protocol.NotifyHarvested)
+	r.log.Info("tree harvested", "by", pl.name, "seed", r.mgr.db.ItemName(plant.Item),
+		"drops", len(drops), "tx", tx, "ty", ty)
+}
+
+// harvestDrop is one RNG-rolled drop of a harvest.
+type harvestDrop struct {
+	item  uint16
+	count uint16
+}
+
+// rollHarvest — server tərəfli RNG (TDD §5):
+//   - 1-4 blok (nadirlik artdıqca azalır),
+//   - 35% ehtimal 1 toxum,
+//   - gems şansı = 50% + rarity%, say rarity ilə artır.
+// Klient nə şansı, nə nəticəni bilmir — yalnız düşən paketi görür.
+func rollHarvest(db *ItemDB, seed uint16, rng *rand.Rand) []harvestDrop {
+	def := db.Get(seed)
+	if def == nil || def.Type != TypeSeed {
+		return nil
+	}
+	var out []harvestDrop
+	// --- blok drop sayı: rarity ilə tərs mütənasib ---
+	maxBlocks := 4
+	switch {
+	case def.Rarity >= 75:
+		maxBlocks = 1
+	case def.Rarity >= 50:
+		maxBlocks = 2
+	case def.Rarity >= 25:
+		maxBlocks = 3
+	}
+	if def.GrowsItem > 0 && db.Known(def.GrowsItem) {
+		n := 1 + rng.Intn(maxBlocks)
+		out = append(out, harvestDrop{item: def.GrowsItem, count: uint16(n)})
+	}
+	// --- toxum düşmə ehtimalı: 35% ---
+	if rng.Float64() < 0.35 {
+		out = append(out, harvestDrop{item: seed, count: 1})
+	}
+	// --- gems ---
+	gemChance := 0.50 + float64(def.Rarity)*0.01
+	if gemChance > 0.95 {
+		gemChance = 0.95
+	}
+	if rng.Float64() < gemChance {
+		n := 1 + rng.Intn(1+def.Rarity/12)
+		out = append(out, harvestDrop{item: ItemGems, count: uint16(n)})
+	}
+	return out
+}
+
 // spawnDrop creates a floating item and broadcasts it.
-func (r *Room) spawnDrop(item byte, count uint16, x, y float64) {
+func (r *Room) spawnDrop(item uint16, count uint16, x, y float64) {
 	d := &dropEnt{
 		id:        r.nextDropID,
 		item:      item,
@@ -962,7 +1246,23 @@ func (r *Room) place(sess SessionRef, p protocol.Place) {
 		return
 	}
 	// the item must exist in this player's inventory (server-side truth)
-	if pl.inv[p.ItemID] <= 0 || !PlaceableOn(p.ItemID, layer) {
+	if !r.mgr.db.Known(p.ItemID) || pl.inv.Count(p.ItemID) <= 0 {
+		reject()
+		return
+	}
+
+	// --- TOXUM: əkmə / calaq yolu (TDD Part 3 §3-§4) ---
+	if r.mgr.db.IsSeed(p.ItemID) {
+		if !inReach(pl.state.X, pl.state.Y, tx, ty) {
+			reject()
+			return
+		}
+		pl.lastPlace = now
+		r.plantOrSplice(sess, pl, tx, ty, p.ItemID)
+		return
+	}
+
+	if !r.mgr.db.IsPlaceable(p.ItemID, layer) {
 		reject()
 		return
 	}
@@ -983,29 +1283,30 @@ func (r *Room) place(sess SessionRef, p protocol.Place) {
 			reject()
 			return
 		}
-		if SolidBlock(p.ItemID) && r.playerOverlapsTile(tx, ty) {
+		if r.mgr.db.IsPlaceable(p.ItemID, LayerFG) && r.mgr.db.Get(p.ItemID).Solid && r.playerOverlapsTile(tx, ty) {
 			reject()
 			return
 		}
 	}
 
 	pl.lastPlace = now
-	r.world.SetLayerTile(layer, tx, ty, p.ItemID)
-	pl.inv[p.ItemID]--
-	if pl.inv[p.ItemID] == 0 {
-		delete(pl.inv, p.ItemID)
+	r.world.SetLayerTile(layer, tx, ty, byte(p.ItemID))
+	// ATOMİK çıxarış — uğursuzsa blok da qoyulmur
+	if !pl.inv.RemoveItem(p.ItemID, 1) {
+		reject()
+		return
 	}
 	pl.invDirty = true
 	r.dirty = true
 	r.statDirty.Store(true)
 	r.mgr.placesAccepted.Add(1)
 
-	bu := protocol.BlockUpdate{TileX: p.TileX, TileY: p.TileY, Layer: layer, BlockID: p.ItemID}.Encode()
+	bu := protocol.BlockUpdate{TileX: p.TileX, TileY: p.TileY, Layer: layer, BlockID: byte(p.ItemID)}.Encode()
 	for _, s := range r.sessions {
 		s.Send(bu)
 	}
 	r.sendInventory(sess, pl)
-	r.log.Debug("block placed", "by", pl.name, "item", BlockName(p.ItemID), "tx", tx, "ty", ty, "layer", layer)
+	r.log.Debug("block placed", "by", pl.name, "item", r.mgr.db.ItemName(p.ItemID), "tx", tx, "ty", ty, "layer", layer)
 }
 
 // playerOverlapsTile reports whether any player body intersects the tile.
@@ -1032,7 +1333,7 @@ func (r *Room) dropItem(sess SessionRef, d protocol.DropItem) {
 	if d.Count < 1 {
 		d.Count = 1
 	}
-	have := pl.inv[d.ItemID]
+	have := pl.inv.Count(d.ItemID)
 	if have < uint16(d.Count) {
 		return
 	}
@@ -1040,9 +1341,8 @@ func (r *Room) dropItem(sess SessionRef, d protocol.DropItem) {
 	if toss > 20 {
 		toss = 20
 	}
-	pl.inv[d.ItemID] -= toss
-	if pl.inv[d.ItemID] == 0 {
-		delete(pl.inv, d.ItemID)
+	if !pl.inv.RemoveItem(d.ItemID, toss) { // atomik
+		return
 	}
 	pl.invDirty = true
 
@@ -1083,12 +1383,12 @@ func (r *Room) sendSnapshots() {
 		})
 	}
 	for id, d := range r.drops {
+		// v3: item DropSpawn paketindən gəlir; snapshot yalnız mövqe daşıyır
 		ents = append(ents, protocol.Entity{
 			ID:    id,
 			X:     int16(math.Round(d.x)),
 			Y:     int16(math.Round(d.y)),
 			State: protocol.StateDrop,
-			Extra: d.item,
 		})
 	}
 
@@ -1137,14 +1437,12 @@ func (r *Room) sendSnapshots() {
 
 // sendInventory pushes the player's full inventory state to the client.
 func (r *Room) sendInventory(sess SessionRef, pl *playerEnt) {
-	inv := protocol.Inventory{}
-	ids := make([]byte, 0, len(pl.inv))
-	for id := range pl.inv {
-		ids = append(ids, id)
+	if pl.inv == nil {
+		pl.inv = NewInventory(r.mgr.db.MaxSlots())
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	for _, id := range ids {
-		inv.Slots = append(inv.Slots, protocol.InventorySlot{ItemID: id, Count: pl.inv[id]})
+	inv := protocol.Inventory{SlotCount: byte(pl.inv.Capacity())}
+	for _, s := range pl.inv.Slots() {
+		inv.Slots = append(inv.Slots, protocol.InventorySlot{ItemID: s.Item, Count: s.Count})
 	}
 	sess.Send(inv.Encode())
 }
@@ -1178,7 +1476,11 @@ func (r *Room) saveInventory(pl *playerEnt, sessionID uint32) {
 	if sess == nil {
 		return
 	}
-	inv := pl.inv
+	raw, err := pl.inv.EncodeJSON()
+	if err != nil {
+		r.log.Warn("inventory encode failed", "err", err)
+		return
+	}
 	uid := sess.UserID()
 	mgr := r.mgr
 	log := r.log
@@ -1187,7 +1489,7 @@ func (r *Room) saveInventory(pl *playerEnt, sessionID uint32) {
 		defer mgr.wg.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := mgr.inv.SaveInventory(ctx, uid, inv); err != nil {
+		if err := mgr.inv.SaveInventory(ctx, uid, raw); err != nil {
 			log.Warn("inventory save failed", "err", err, "uid", uid)
 			return
 		}

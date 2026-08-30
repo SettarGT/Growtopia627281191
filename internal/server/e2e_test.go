@@ -51,6 +51,13 @@ func syncSnapshots(t *testing.T, conn *websocket.Conn) {
 	}
 }
 
+// starter — standart item bazasındakı starter kit sayı.
+func starter(t *testing.T, item byte) uint16 {
+	t.Helper()
+	kit := game.DefaultItemDB().StarterKit()
+	return kit[uint16(item)]
+}
+
 func standTile(t *testing.T, conn *websocket.Conn) (uint16, uint16) {
 	t.Helper()
 	for i := 0; i < 20; i++ {
@@ -243,7 +250,7 @@ func TestPunchRejectAndBreak(t *testing.T) {
 	// qırılan blok item kimi düşməlidir (S2CDropSpawn)
 	ds := wsReadUntil(t, conn, protocol.S2CDropSpawn, 3*time.Second)
 	d, _ := protocol.DecodeDropSpawn(ds)
-	if d.ItemID != game.BlockRock {
+	if d.ItemID != uint16(game.BlockRock) {
 		t.Fatalf("düşən item daş olmalıdır: %+v", d)
 	}
 
@@ -252,12 +259,12 @@ func TestPunchRejectAndBreak(t *testing.T) {
 	inv, _ := protocol.DecodeInventory(invPkt)
 	rockCount := uint16(0)
 	for _, slot := range inv.Slots {
-		if slot.ItemID == game.BlockRock {
+		if slot.ItemID == uint16(game.BlockRock) {
 			rockCount = slot.Count
 		}
 	}
-	if rockCount != game.StarterKit()[game.BlockRock]+1 {
-		t.Fatalf("pickuptan sonra daş sayı %d olmalıdır: %+v", game.StarterKit()[game.BlockRock]+1, inv.Slots)
+	if rockCount != starter(t, game.BlockRock)+1 {
+		t.Fatalf("pickuptan sonra daş sayı %d olmalıdır: %+v", starter(t, game.BlockRock)+1, inv.Slots)
 	}
 }
 
@@ -406,7 +413,7 @@ func TestWorldSavePersistence(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("dünya bazada tapılmadı: %v %v", found, err)
 	}
-	world, err := game.DecodeBlob("start", rec.Data)
+	world, err := game.DecodeBlob("start", rec.Data, game.DefaultItemDB())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,7 +462,7 @@ func TestPlaceBlockFromInventory(t *testing.T) {
 
 	// oyunçu platformada (50,45) dayanır; (52,44) boş və reach daxilində
 	wsSend(t, conn, protocol.Place{SessionID: sessID, Seq: 1, TileX: 52, TileY: 44,
-		Layer: protocol.LayerFG, ItemID: game.BlockDirt}.Encode())
+		Layer: protocol.LayerFG, ItemID: uint16(game.BlockDirt)}.Encode())
 	bu := wsReadUntil(t, conn, protocol.S2CBlockUpdate, 3*time.Second)
 	b, _ := protocol.DecodeBlockUpdate(bu)
 	if b.TileX != 52 || b.TileY != 44 || b.Layer != protocol.LayerFG || b.BlockID != game.BlockDirt {
@@ -465,11 +472,11 @@ func TestPlaceBlockFromInventory(t *testing.T) {
 	inv, _ := protocol.DecodeInventory(invPkt)
 	dirt := uint16(0)
 	for _, s := range inv.Slots {
-		if s.ItemID == game.BlockDirt {
+		if s.ItemID == uint16(game.BlockDirt) {
 			dirt = s.Count
 		}
 	}
-	if dirt != game.StarterKit()[game.BlockDirt]-1 {
+	if dirt != starter(t, game.BlockDirt)-1 {
 		t.Fatalf("inventar 19 torpaq göstərməlidir: %d", dirt)
 	}
 }
@@ -484,7 +491,7 @@ func TestPlaceRejections(t *testing.T) {
 
 	// 1) dolu xana: (51,46) platform daşı
 	wsSend(t, conn, protocol.Place{SessionID: sessID, Seq: 1, TileX: 51, TileY: 46,
-		Layer: protocol.LayerFG, ItemID: game.BlockDirt}.Encode())
+		Layer: protocol.LayerFG, ItemID: uint16(game.BlockDirt)}.Encode())
 	bu := wsReadUntil(t, conn, protocol.S2CBlockUpdate, 3*time.Second)
 	b, _ := protocol.DecodeBlockUpdate(bu)
 	if b.BlockID != game.BlockRock {
@@ -494,7 +501,7 @@ func TestPlaceRejections(t *testing.T) {
 	time.Sleep(250 * time.Millisecond)
 	// 2) inventarda olmayan item (obsidian)
 	wsSend(t, conn, protocol.Place{SessionID: sessID, Seq: 2, TileX: 52, TileY: 44,
-		Layer: protocol.LayerFG, ItemID: game.BlockObsidian}.Encode())
+		Layer: protocol.LayerFG, ItemID: uint16(game.BlockObsidian)}.Encode())
 	bu = wsReadUntil(t, conn, protocol.S2CBlockUpdate, 3*time.Second)
 	b, _ = protocol.DecodeBlockUpdate(bu)
 	if b.BlockID != game.BlockAir {
@@ -504,7 +511,7 @@ func TestPlaceRejections(t *testing.T) {
 	time.Sleep(250 * time.Millisecond)
 	// 3) öz üstünə qoyma (solid blok, oyunçu içindədir)
 	wsSend(t, conn, protocol.Place{SessionID: sessID, Seq: 3, TileX: 50, TileY: 45,
-		Layer: protocol.LayerFG, ItemID: game.BlockDirt}.Encode())
+		Layer: protocol.LayerFG, ItemID: uint16(game.BlockDirt)}.Encode())
 	bu = wsReadUntil(t, conn, protocol.S2CBlockUpdate, 3*time.Second)
 	b, _ = protocol.DecodeBlockUpdate(bu)
 	if b.BlockID != game.BlockAir {
@@ -523,10 +530,10 @@ func TestDropItemAndMagnetPickup(t *testing.T) {
 
 	// 1 torpaq at
 	wsSend(t, conn, protocol.DropItem{SessionID: sessID, Seq: 1,
-		ItemID: game.BlockDirt, Count: 1}.Encode())
+		ItemID: uint16(game.BlockDirt), Count: 1}.Encode())
 	spawn := wsReadUntil(t, conn, protocol.S2CDropSpawn, 3*time.Second)
 	ds, _ := protocol.DecodeDropSpawn(spawn)
-	if ds.ItemID != game.BlockDirt || ds.Count != 1 {
+	if ds.ItemID != uint16(game.BlockDirt) || ds.Count != 1 {
 		t.Fatalf("yerə düşən item yanlışdır: %+v", ds)
 	}
 	if ds.DropID == 0 {
@@ -538,11 +545,11 @@ func TestDropItemAndMagnetPickup(t *testing.T) {
 	inv, _ := protocol.DecodeInventory(invPkt)
 	dirt := uint16(0)
 	for _, s := range inv.Slots {
-		if s.ItemID == game.BlockDirt {
+		if s.ItemID == uint16(game.BlockDirt) {
 			dirt = s.Count
 		}
 	}
-	if dirt != game.StarterKit()[game.BlockDirt]-1 {
+	if dirt != starter(t, game.BlockDirt)-1 {
 		t.Fatalf("atılan item inventardan düşməlidir: %d", dirt)
 	}
 
@@ -556,11 +563,11 @@ func TestDropItemAndMagnetPickup(t *testing.T) {
 	inv, _ = protocol.DecodeInventory(invPkt)
 	dirt = 0
 	for _, s := range inv.Slots {
-		if s.ItemID == game.BlockDirt {
+		if s.ItemID == uint16(game.BlockDirt) {
 			dirt = s.Count
 		}
 	}
-	if dirt != game.StarterKit()[game.BlockDirt] {
+	if dirt != starter(t, game.BlockDirt) {
 		t.Fatalf("yığılmış item inventara qayıtmalıdır: %d", dirt)
 	}
 }

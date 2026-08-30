@@ -24,6 +24,8 @@ type Config struct {
 	RedisDB     int
 	DataDir     string // dev-fallback storage directory
 
+	ItemsFile string // item DB JSON (TDD Part 3 §1); boş = standart baza
+
 	WorldName string // the single world used during Part 1
 
 	// Simulation
@@ -60,6 +62,7 @@ func FromEnv() (*Config, error) {
 		RedisAddr:       env("REDIS_ADDR", ""),
 		RedisDB:         envInt("REDIS_DB", 0),
 		DataDir:         env("DATA_DIR", "./data"),
+		ItemsFile:       env("ITEMS_FILE", "config/items.json"),
 		WorldName:       env("WORLD_NAME", "start"),
 		SimRate:         envInt("SIM_RATE", 30),
 		SnapshotEvery:   envInt("SNAPSHOT_EVERY", 1),

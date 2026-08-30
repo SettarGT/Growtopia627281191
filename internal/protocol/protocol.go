@@ -45,6 +45,8 @@ const (
 	S2CDropRemove   byte = 0x8A // a floating item was picked up / despawned
 	S2CInventory    byte = 0x8B // full inventory state for a player
 	S2CPlayerEffect byte = 0x8C // hazard hit / knockback feedback
+	S2CPlantUpdate  byte = 0x8D // plant planted / spliced / removed
+	S2CNotify       byte = 0x8E // client notification (toast message codes)
 )
 
 // ---------------------------------------------------------------------------
@@ -60,7 +62,7 @@ const (
 )
 
 const (
-	ProtocolVersion uint16 = 2
+	ProtocolVersion uint16 = 3
 
 	MinUsernameLen = 3
 	MaxUsernameLen = 16
@@ -109,7 +111,24 @@ const (
 	StateFacingRight byte = 1 << 0
 	StateOnGround    byte = 1 << 1
 	StateMoving      byte = 1 << 2
-	StateDrop        byte = 1 << 7 // entity is a floating item, Extra = item id
+	StateDrop        byte = 1 << 7 // entity is a floating item (v3: Extra = 0, item DropSpawn-dan öyrənilir)
+)
+
+// PlantUpdate flags (S2CPlantUpdate.Flags bitləri).
+const (
+	PlantFlagSplice  byte = 1 << 0 // calaq baş verdi → splice vizual effekti
+	PlantFlagHarvest byte = 1 << 1 // ağac yığıldı → harvest effekti
+)
+
+// Notify codes (S2CNotify.Code) — klient bunları yerli mesajlara çevirir.
+const (
+	NotifyInvFull        byte = 1 // inventar doludur — item yerində qaldı
+	NotifySeedsDontMix   byte = 2 // "These seeds don't mix!"
+	NotifyAlreadyGrowing byte = 3 // bu xanada artıq toxum böyüyür
+	NotifyNoGround       byte = 4 // altında qati blok yoxdur
+	NotifyPlanted        byte = 5 // toxum əkildi
+	NotifySpliced        byte = 6 // calaq ugurludur
+	NotifyHarvested      byte = 7 // ağac yığıldı
 )
 
 // ErrMalformed is returned when a packet cannot be decoded.
@@ -407,19 +426,21 @@ func DecodePunch(b []byte) (*Punch, error) {
 }
 
 // Place is the block placement intent packet (C2SPlace). Grid coordinates
-// only — the server re-validates reach, emptiness and inventory.
+// only — the server re-validates reach, emptiness and inventory. Toxum
+// əkiləndə də eyni paket istifadə olunur (server item tipinə görə qərar
+// verir: blok → yerə qoyulur, toxum → əkilir/calaq olunur).
 type Place struct {
 	SessionID uint32
 	Seq       uint32
 	TileX     uint16
 	TileY     uint16
 	Layer     byte
-	ItemID    byte
+	ItemID    uint16
 }
 
 // Encode serializes the place packet.
 func (p Place) Encode() []byte {
-	return NewWriter(C2SPlace).U32(p.SessionID).U32(p.Seq).U16(p.TileX).U16(p.TileY).U8(p.Layer).U8(p.ItemID).Packet()
+	return NewWriter(C2SPlace).U32(p.SessionID).U32(p.Seq).U16(p.TileX).U16(p.TileY).U8(p.Layer).U16(p.ItemID).Packet()
 }
 
 // DecodePlace parses a C2SPlace payload.
@@ -447,7 +468,7 @@ func DecodePlace(b []byte) (*Place, error) {
 	if p.Layer, err = r.U8(); err != nil {
 		return nil, err
 	}
-	if p.ItemID, err = r.U8(); err != nil {
+	if p.ItemID, err = r.U16(); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -457,13 +478,13 @@ func DecodePlace(b []byte) (*Place, error) {
 type DropItem struct {
 	SessionID uint32
 	Seq       uint32
-	ItemID    byte
+	ItemID    uint16
 	Count     byte
 }
 
 // Encode serializes the drop-item packet.
 func (p DropItem) Encode() []byte {
-	return NewWriter(C2SDropItem).U32(p.SessionID).U32(p.Seq).U8(p.ItemID).U8(p.Count).Packet()
+	return NewWriter(C2SDropItem).U32(p.SessionID).U32(p.Seq).U16(p.ItemID).U8(p.Count).Packet()
 }
 
 // DecodeDropItem parses a C2SDropItem payload.
@@ -482,7 +503,7 @@ func DecodeDropItem(b []byte) (*DropItem, error) {
 	if p.Seq, err = r.U32(); err != nil {
 		return nil, err
 	}
-	if p.ItemID, err = r.U8(); err != nil {
+	if p.ItemID, err = r.U16(); err != nil {
 		return nil, err
 	}
 	if p.Count, err = r.U8(); err != nil {
@@ -581,7 +602,7 @@ type Entity struct {
 	X     int16
 	Y     int16
 	State byte
-	Extra byte // item id when State has StateDrop set
+	Extra byte // v2: drop item id; v3: 0 (drop item-ı DropSpawn paketindən al)
 }
 
 // Snapshot is the authoritative world state broadcast (S2CSnapshot).
@@ -738,7 +759,7 @@ func (p TileDamage) Encode() []byte {
 // DropSpawn announces a new floating item in the world.
 type DropSpawn struct {
 	DropID uint32
-	ItemID byte
+	ItemID uint16
 	Count  byte
 	X      int16
 	Y      int16
@@ -746,7 +767,7 @@ type DropSpawn struct {
 
 // Encode serializes the drop-spawn packet.
 func (p DropSpawn) Encode() []byte {
-	return NewWriter(S2CDropSpawn).U32(p.DropID).U8(p.ItemID).U8(p.Count).I16(p.X).I16(p.Y).Packet()
+	return NewWriter(S2CDropSpawn).U32(p.DropID).U16(p.ItemID).U8(p.Count).I16(p.X).I16(p.Y).Packet()
 }
 
 // DropRemove announces a floating item vanished (picked up or despawned).
@@ -759,22 +780,24 @@ func (p DropRemove) Encode() []byte {
 	return NewWriter(S2CDropRemove).U32(p.DropID).Packet()
 }
 
-// Inventory is the full inventory state of the receiving player.
+// Inventory is the full inventory state of the receiving player (v3):
+// slot tutumu + dolu slotlar.
 type Inventory struct {
-	Slots []InventorySlot
+	SlotCount byte // ümumi slot sayı (standart 16)
+	Slots     []InventorySlot
 }
 
 // InventorySlot is one item stack.
 type InventorySlot struct {
-	ItemID byte
+	ItemID uint16
 	Count  uint16
 }
 
 // Encode serializes the inventory packet.
 func (p Inventory) Encode() []byte {
-	w := NewWriter(S2CInventory).U8(byte(len(p.Slots)))
+	w := NewWriter(S2CInventory).U8(p.SlotCount).U8(byte(len(p.Slots)))
 	for i := range p.Slots {
-		w.U8(p.Slots[i].ItemID).U16(p.Slots[i].Count)
+		w.U16(p.Slots[i].ItemID).U16(p.Slots[i].Count)
 	}
 	return w.Packet()
 }
@@ -817,7 +840,7 @@ func DecodeDropSpawn(b []byte) (*DropSpawn, error) {
 	if p.DropID, err = r.U32(); err != nil {
 		return nil, err
 	}
-	if p.ItemID, err = r.U8(); err != nil {
+	if p.ItemID, err = r.U16(); err != nil {
 		return nil, err
 	}
 	if p.Count, err = r.U8(); err != nil {
@@ -857,14 +880,18 @@ func DecodeInventory(b []byte) (*Inventory, error) {
 	if r.ID() != S2CInventory {
 		return nil, fmt.Errorf("%w: expected S2CInventory, got 0x%02x", ErrMalformed, r.ID())
 	}
+	slotCount, err := r.U8()
+	if err != nil {
+		return nil, err
+	}
 	n, err := r.U8()
 	if err != nil {
 		return nil, err
 	}
-	p := &Inventory{Slots: make([]InventorySlot, 0, n)}
+	p := &Inventory{SlotCount: slotCount, Slots: make([]InventorySlot, 0, n)}
 	for i := 0; i < int(n); i++ {
 		var slot InventorySlot
-		if slot.ItemID, err = r.U8(); err != nil {
+		if slot.ItemID, err = r.U16(); err != nil {
 			return nil, err
 		}
 		if slot.Count, err = r.U16(); err != nil {
@@ -907,6 +934,83 @@ type PlayerEffect struct {
 // Encode serializes the player-effect packet.
 func (p PlayerEffect) Encode() []byte {
 	return NewWriter(S2CPlayerEffect).U32(p.EntityID).U8(p.Effect).U8(p.Value).Packet()
+}
+
+// PlantUpdate announces a plant state change (TDD Part 3 §3/§4).
+// ItemID=0 → xanadakı bitki silindi (yığıldı/qırıldı). NowSec server
+// vaxtını daşıyır — klient saat fərqini (skew) bununla hesablayır və
+// böyümə mərhələsini (NowSec - PlantedAt)/(HarvestAt - PlantedAt) ilə
+// ÖZÜ render edir.
+type PlantUpdate struct {
+	TileX      uint16
+	TileY      uint16
+	ItemID     uint16 // toxum item id (0 = removed)
+	NowSec     uint32 // server vaxtı (unix saniyə)
+	HarvestSec uint32 // hazır olacaq vaxt (unix saniyə)
+	Flags      byte   // PlantFlagSplice / PlantFlagHarvest
+}
+
+// Encode serializes the plant update packet.
+func (p PlantUpdate) Encode() []byte {
+	return NewWriter(S2CPlantUpdate).U16(p.TileX).U16(p.TileY).U16(p.ItemID).
+		U32(p.NowSec).U32(p.HarvestSec).U8(p.Flags).Packet()
+}
+
+// DecodePlantUpdate parses an S2CPlantUpdate payload.
+func DecodePlantUpdate(b []byte) (*PlantUpdate, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CPlantUpdate {
+		return nil, fmt.Errorf("%w: expected S2CPlantUpdate, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &PlantUpdate{}
+	if p.TileX, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.TileY, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.ItemID, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.NowSec, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.HarvestSec, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.Flags, err = r.U8(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// Notify is a lightweight client notification (toast) code.
+type Notify struct {
+	Code byte
+}
+
+// Encode serializes the notify packet.
+func (p Notify) Encode() []byte {
+	return NewWriter(S2CNotify).U8(p.Code).Packet()
+}
+
+// DecodeNotify parses an S2CNotify payload.
+func DecodeNotify(b []byte) (*Notify, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CNotify {
+		return nil, fmt.Errorf("%w: expected S2CNotify, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &Notify{}
+	if p.Code, err = r.U8(); err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 // FailMsg returns a human readable message for a failure code.

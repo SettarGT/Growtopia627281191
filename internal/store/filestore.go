@@ -28,7 +28,7 @@ type FileStore struct {
 	bans map[string]banRow
 
 	invMu sync.Mutex
-	inv   map[int64]map[byte]uint16 // userID -> item stacks
+	inv   map[int64]string // userID -> inventory JSON
 
 	presenceMu sync.Mutex
 	online     map[int64]string // userID -> world
@@ -60,7 +60,7 @@ func NewFileStore(dir string) (*FileStore, error) {
 		byID:   map[int64]User{},
 		nextID: 1,
 		bans:   map[string]banRow{},
-		inv:    map[int64]map[byte]uint16{},
+		inv:    map[int64]string{},
 		online: map[int64]string{},
 	}
 	if err := fs.load(); err != nil {
@@ -187,29 +187,17 @@ func (fs *FileStore) HWIDOfUser(_ context.Context, username string) (string, err
 
 // ---- Inventory ----
 
-// LoadInventory reads the persisted item stacks of an account.
-func (fs *FileStore) LoadInventory(_ context.Context, userID int64) (map[byte]uint16, error) {
+// LoadInventory reads the persisted inventory JSON of an account.
+func (fs *FileStore) LoadInventory(_ context.Context, userID int64) (string, error) {
 	fs.invMu.Lock()
 	defer fs.invMu.Unlock()
-	inv, ok := fs.inv[userID]
-	if !ok {
-		return nil, nil
-	}
-	out := make(map[byte]uint16, len(inv))
-	for k, v := range inv {
-		out[k] = v
-	}
-	return out, nil
+	return fs.inv[userID], nil // yoxdursa "" qaytarır
 }
 
-// SaveInventory persists the item stacks of an account.
-func (fs *FileStore) SaveInventory(_ context.Context, userID int64, inv map[byte]uint16) error {
+// SaveInventory persists the inventory JSON of an account.
+func (fs *FileStore) SaveInventory(_ context.Context, userID int64, raw string) error {
 	fs.invMu.Lock()
-	cp := make(map[byte]uint16, len(inv))
-	for k, v := range inv {
-		cp[k] = v
-	}
-	fs.inv[userID] = cp
+	fs.inv[userID] = raw
 	b, _ := json.MarshalIndent(fs.inv, "", " ")
 	fs.invMu.Unlock()
 	return os.WriteFile(fs.invPath(), b, 0o644)
