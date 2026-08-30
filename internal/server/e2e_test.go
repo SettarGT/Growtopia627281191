@@ -32,6 +32,25 @@ func testLogger() *slog.Logger {
 }
 
 // standTile reads a snapshot and returns the tile the player stands on.
+// syncSnapshots buffer-lənmiş snapshot backlog-unu sürətlə boşaldır ki,
+// sonrakı oxumalar CARİ (canlı) vəziyyəti görsün. Backlog oxuması
+// mikrosoaniyələr çəkir; canlı axın 30 Hz-dir — ilk "yavaş" oxuma
+// canlı kənara çatdıq deməkdir. (Gorilla-da timeout xətası bağlantını
+// öldürdüyü üçün deadline yox, vaxt ölçmə istifadə olunur.)
+func syncSnapshots(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	for i := 0; i < 5000; i++ {
+		t0 := time.Now()
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, _, err := conn.ReadMessage(); err != nil {
+			t.Fatal("sync read:", err)
+		}
+		if time.Since(t0) > 20*time.Millisecond {
+			return
+		}
+	}
+}
+
 func standTile(t *testing.T, conn *websocket.Conn) (uint16, uint16) {
 	t.Helper()
 	for i := 0; i < 20; i++ {
@@ -73,7 +92,7 @@ func newTestServer(t *testing.T) (*Server, *store.FileStore) {
 		MaxLoginWorkers: 2,
 	}
 	ring := NewLogRing(nil, 100)
-	srv := New(cfg, testLogger(), ring, fs, fs, fs, store.NewMemPresence())
+	srv := New(cfg, testLogger(), ring, fs, fs, fs, store.NewMemPresence(), fs)
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +143,7 @@ func wsReadUntil(t *testing.T, conn *websocket.Conn, id byte, timeout time.Durat
 
 func loginWS(t *testing.T, conn *websocket.Conn, mode byte, user, pass, hwid string) (uint32, string) {
 	t.Helper()
-	wsSend(t, conn, (&protocol.Login{Version: 1, Mode: mode, Username: user, Secret: pass, HWID: hwid}).Encode())
+	wsSend(t, conn, (&protocol.Login{Version: protocol.ProtocolVersion, Mode: mode, Username: user, Secret: pass, HWID: hwid}).Encode())
 	ok := wsReadUntil(t, conn, protocol.S2CLoginOK, 10*time.Second)
 	r, _ := protocol.NewReader(ok)
 	_ = r.ID()
@@ -199,24 +218,46 @@ func TestPunchRejectAndBreak(t *testing.T) {
 	conn := wsDial(t, srv)
 	sessID, _ := loginWS(t, conn, protocol.LoginModeRegister, "UserC", "parol123", "web-dev-c")
 
-	// uzaq tile: (5, 52) bedrock — həm uzaq, həm qırılmaz
-	wsSend(t, conn, protocol.Punch{SessionID: sessID, Seq: 1, TileX: 5, TileY: 52}.Encode())
+	// uzaq tile: (5, 59) bedrock — həm uzaq, həm qırılmaz
+	wsSend(t, conn, protocol.Punch{SessionID: sessID, Seq: 1, TileX: 5, TileY: 59, Layer: protocol.LayerFG}.Encode())
 	bu := wsReadUntil(t, conn, protocol.S2CBlockUpdate, 3*time.Second)
 	b, _ := protocol.DecodeBlockUpdate(bu)
-	if b.TileX != 5 || b.TileY != 52 || b.BlockID != game.BlockBedrock {
+	if b.TileX != 5 || b.TileY != 59 || b.BlockID != game.BlockBedrock {
 		t.Fatalf("rədd cavabı cari blok (bedrock=2) olmalıdır: %+v", b)
 	}
 
-	// altımızdaki torpaq: 3 zərbə → qırılmalı
+	// altımızdakı platform daşı: 3 zərbə → qırılmalı
+	// (rədd punch-ı lastPunch yenilədiyi üçün cooldown-u gözlə)
+	time.Sleep(250 * time.Millisecond)
 	tx, ty := standTile(t, conn)
 	for i := 0; i < 3; i++ {
-		wsSend(t, conn, protocol.Punch{SessionID: sessID, Seq: uint32(10 + i), TileX: tx, TileY: ty}.Encode())
-		time.Sleep(200 * time.Millisecond) // cooldown 150ms
+		wsSend(t, conn, protocol.Punch{SessionID: sessID, Seq: uint32(10 + i), TileX: tx, TileY: ty, Layer: protocol.LayerFG}.Encode())
+		time.Sleep(250 * time.Millisecond) // cooldown 200ms
 	}
 	bu = wsReadUntil(t, conn, protocol.S2CBlockUpdate, 3*time.Second)
 	b2, _ := protocol.DecodeBlockUpdate(bu)
 	if b2.BlockID != 0 {
 		t.Fatalf("3 zərbədən sonra bloq qırılmalıdır: %+v", b2)
+	}
+
+	// qırılan blok item kimi düşməlidir (S2CDropSpawn)
+	ds := wsReadUntil(t, conn, protocol.S2CDropSpawn, 3*time.Second)
+	d, _ := protocol.DecodeDropSpawn(ds)
+	if d.ItemID != game.BlockRock {
+		t.Fatalf("düşən item daş olmalıdır: %+v", d)
+	}
+
+	// düşən item maqnitlə yığılmalı → inventar paketi gəlməlidir
+	invPkt := wsReadUntil(t, conn, protocol.S2CInventory, 5*time.Second)
+	inv, _ := protocol.DecodeInventory(invPkt)
+	rockCount := uint16(0)
+	for _, slot := range inv.Slots {
+		if slot.ItemID == game.BlockRock {
+			rockCount = slot.Count
+		}
+	}
+	if rockCount != game.StarterKit()[game.BlockRock]+1 {
+		t.Fatalf("pickuptan sonra daş sayı %d olmalıdır: %+v", game.StarterKit()[game.BlockRock]+1, inv.Slots)
 	}
 }
 
@@ -260,7 +301,7 @@ func TestHWIDBan(t *testing.T) {
 
 	// eyni cihazdan YENİ hesab
 	conn2 := wsDial(t, srv)
-	wsSend(t, conn2, (&protocol.Login{Version: 1, Mode: protocol.LoginModeRegister,
+	wsSend(t, conn2, (&protocol.Login{Version: protocol.ProtocolVersion, Mode: protocol.LoginModeRegister,
 		Username: "BadGuy2", Secret: "parol123", HWID: "web-banned-dev"}).Encode())
 	fail := wsReadUntil(t, conn2, protocol.S2CLoginFail, 5*time.Second)
 	r, _ := protocol.NewReader(fail)
@@ -284,7 +325,7 @@ func TestUDPClientFullFlow(t *testing.T) {
 	}
 	defer conn.Close()
 
-	_, err = conn.Write((&protocol.Login{Version: 1, Mode: protocol.LoginModeRegister,
+	_, err = conn.Write((&protocol.Login{Version: protocol.ProtocolVersion, Mode: protocol.LoginModeRegister,
 		Username: "UdpBot", Secret: "parol123", HWID: "udp-dev-1"}).Encode())
 	if err != nil {
 		t.Fatal(err)
@@ -343,11 +384,11 @@ func TestWorldSavePersistence(t *testing.T) {
 	conn := wsDial(t, srv)
 	sessID, _ := loginWS(t, conn, protocol.LoginModeRegister, "Builder", "parol123", "web-dev-b")
 
-	// 3 zərbə ilə blok qır
+	// 3 zərbə ilə blok qır (platform daşı)
 	tx, ty := standTile(t, conn)
 	for i := 0; i < 3; i++ {
-		wsSend(t, conn, protocol.Punch{SessionID: sessID, Seq: uint32(i + 1), TileX: tx, TileY: ty}.Encode())
-		time.Sleep(200 * time.Millisecond)
+		wsSend(t, conn, protocol.Punch{SessionID: sessID, Seq: uint32(i + 1), TileX: tx, TileY: ty, Layer: protocol.LayerFG}.Encode())
+		time.Sleep(250 * time.Millisecond)
 	}
 	wsReadUntil(t, conn, protocol.S2CBlockUpdate, 3*time.Second)
 
@@ -385,13 +426,13 @@ func TestTokenReconnect(t *testing.T) {
 	conn.Close()
 
 	conn2 := wsDial(t, srv)
-	wsSend(t, conn2, (&protocol.Login{Version: 1, Mode: protocol.LoginModeToken,
+	wsSend(t, conn2, (&protocol.Login{Version: protocol.ProtocolVersion, Mode: protocol.LoginModeToken,
 		Username: "TokUser", Secret: token, HWID: "web-dev-t"}).Encode())
 	wsReadUntil(t, conn2, protocol.S2CLoginOK, 5*time.Second)
 
 	// token başqa cihazda işləməməlidir
 	conn3 := wsDial(t, srv)
-	wsSend(t, conn3, (&protocol.Login{Version: 1, Mode: protocol.LoginModeToken,
+	wsSend(t, conn3, (&protocol.Login{Version: protocol.ProtocolVersion, Mode: protocol.LoginModeToken,
 		Username: "TokUser", Secret: token, HWID: "web-OTHER"}).Encode())
 	fail := wsReadUntil(t, conn3, protocol.S2CLoginFail, 5*time.Second)
 	r, _ := protocol.NewReader(fail)
@@ -399,5 +440,198 @@ func TestTokenReconnect(t *testing.T) {
 	code, _ := r.U8()
 	if code != protocol.FailAuth {
 		t.Fatalf("stolen token rədd edilməli: %d", code)
+	}
+}
+
+// --- Part 2: placement ------------------------------------------------------
+
+// Starter kit-dən blok qoyma: boş xana + inventarda var → BlockUpdate +
+// inventar paketi (say azalır).
+func TestPlaceBlockFromInventory(t *testing.T) {
+	srv, _ := newTestServer(t)
+	conn := wsDial(t, srv)
+	sessID, _ := loginWS(t, conn, protocol.LoginModeRegister, "Builder2", "parol123", "web-dev-p2a")
+	time.Sleep(300 * time.Millisecond) // punch/place cooldown reset
+
+	// oyunçu platformada (50,45) dayanır; (52,44) boş və reach daxilində
+	wsSend(t, conn, protocol.Place{SessionID: sessID, Seq: 1, TileX: 52, TileY: 44,
+		Layer: protocol.LayerFG, ItemID: game.BlockDirt}.Encode())
+	bu := wsReadUntil(t, conn, protocol.S2CBlockUpdate, 3*time.Second)
+	b, _ := protocol.DecodeBlockUpdate(bu)
+	if b.TileX != 52 || b.TileY != 44 || b.Layer != protocol.LayerFG || b.BlockID != game.BlockDirt {
+		t.Fatalf("qoyulan blok yayınımlanmalıdır: %+v", b)
+	}
+	invPkt := wsReadUntil(t, conn, protocol.S2CInventory, 3*time.Second)
+	inv, _ := protocol.DecodeInventory(invPkt)
+	dirt := uint16(0)
+	for _, s := range inv.Slots {
+		if s.ItemID == game.BlockDirt {
+			dirt = s.Count
+		}
+	}
+	if dirt != game.StarterKit()[game.BlockDirt]-1 {
+		t.Fatalf("inventar 19 torpaq göstərməlidir: %d", dirt)
+	}
+}
+
+// Qadağan olunan placement-lər: dolu xana, inventarda olmayan item,
+// öz üstünə qoyma — hamısı rollback paketi ilə rədd edilməlidir.
+func TestPlaceRejections(t *testing.T) {
+	srv, _ := newTestServer(t)
+	conn := wsDial(t, srv)
+	sessID, _ := loginWS(t, conn, protocol.LoginModeRegister, "Griefer", "parol123", "web-dev-p2b")
+	time.Sleep(300 * time.Millisecond)
+
+	// 1) dolu xana: (51,46) platform daşı
+	wsSend(t, conn, protocol.Place{SessionID: sessID, Seq: 1, TileX: 51, TileY: 46,
+		Layer: protocol.LayerFG, ItemID: game.BlockDirt}.Encode())
+	bu := wsReadUntil(t, conn, protocol.S2CBlockUpdate, 3*time.Second)
+	b, _ := protocol.DecodeBlockUpdate(bu)
+	if b.BlockID != game.BlockRock {
+		t.Fatalf("dolu xana rədd edilməli (cari blok geri): %+v", b)
+	}
+
+	time.Sleep(250 * time.Millisecond)
+	// 2) inventarda olmayan item (obsidian)
+	wsSend(t, conn, protocol.Place{SessionID: sessID, Seq: 2, TileX: 52, TileY: 44,
+		Layer: protocol.LayerFG, ItemID: game.BlockObsidian}.Encode())
+	bu = wsReadUntil(t, conn, protocol.S2CBlockUpdate, 3*time.Second)
+	b, _ = protocol.DecodeBlockUpdate(bu)
+	if b.BlockID != game.BlockAir {
+		t.Fatalf("olmayan item yerə qoyulmamalıdır: %+v", b)
+	}
+
+	time.Sleep(250 * time.Millisecond)
+	// 3) öz üstünə qoyma (solid blok, oyunçu içindədir)
+	wsSend(t, conn, protocol.Place{SessionID: sessID, Seq: 3, TileX: 50, TileY: 45,
+		Layer: protocol.LayerFG, ItemID: game.BlockDirt}.Encode())
+	bu = wsReadUntil(t, conn, protocol.S2CBlockUpdate, 3*time.Second)
+	b, _ = protocol.DecodeBlockUpdate(bu)
+	if b.BlockID != game.BlockAir {
+		t.Fatalf("öz xanasına qoymaq qadağan: %+v", b)
+	}
+}
+
+// --- Part 2: item atma + yığımlama ------------------------------------------
+
+// Q düyməsi: item yerə düşür (DropSpawn), maqnit onu geri yığıdır
+// (DropRemove + inventar artır).
+func TestDropItemAndMagnetPickup(t *testing.T) {
+	srv, _ := newTestServer(t)
+	conn := wsDial(t, srv)
+	sessID, _ := loginWS(t, conn, protocol.LoginModeRegister, "Thrower", "parol123", "web-dev-p2c")
+
+	// 1 torpaq at
+	wsSend(t, conn, protocol.DropItem{SessionID: sessID, Seq: 1,
+		ItemID: game.BlockDirt, Count: 1}.Encode())
+	spawn := wsReadUntil(t, conn, protocol.S2CDropSpawn, 3*time.Second)
+	ds, _ := protocol.DecodeDropSpawn(spawn)
+	if ds.ItemID != game.BlockDirt || ds.Count != 1 {
+		t.Fatalf("yerə düşən item yanlışdır: %+v", ds)
+	}
+	if ds.DropID == 0 {
+		t.Fatal("drop ID unikal olmalıdır")
+	}
+
+	// inventar dərhal azalır (19)
+	invPkt := wsReadUntil(t, conn, protocol.S2CInventory, 3*time.Second)
+	inv, _ := protocol.DecodeInventory(invPkt)
+	dirt := uint16(0)
+	for _, s := range inv.Slots {
+		if s.ItemID == game.BlockDirt {
+			dirt = s.Count
+		}
+	}
+	if dirt != game.StarterKit()[game.BlockDirt]-1 {
+		t.Fatalf("atılan item inventardan düşməlidir: %d", dirt)
+	}
+
+	// maqnit itemi geri gətirir → DropRemove + inventar 20
+	rm := wsReadUntil(t, conn, protocol.S2CDropRemove, 6*time.Second)
+	dr, _ := protocol.DecodeDropRemove(rm)
+	if dr.DropID != ds.DropID {
+		t.Fatalf("silinən drop ID fərqlidir: %d != %d", dr.DropID, ds.DropID)
+	}
+	invPkt = wsReadUntil(t, conn, protocol.S2CInventory, 3*time.Second)
+	inv, _ = protocol.DecodeInventory(invPkt)
+	dirt = 0
+	for _, s := range inv.Slots {
+		if s.ItemID == game.BlockDirt {
+			dirt = s.Count
+		}
+	}
+	if dirt != game.StarterKit()[game.BlockDirt] {
+		t.Fatalf("yığılmış item inventara qayıtmalıdır: %d", dirt)
+	}
+}
+
+// --- Part 2: zədə reseti ------------------------------------------------------
+
+// Zədə sistemi: daş (3 vuruş) 2 zərbə → çatlar (33%, 66%); 5 saniyə sükut →
+// çatlar sıfırlanır (0 broadcast), sonra zərbə yenidən 33%-dən başlayır.
+func TestDamageCracksAndReset(t *testing.T) {
+	srv, _ := newTestServer(t)
+	conn := wsDial(t, srv)
+	sessID, _ := loginWS(t, conn, protocol.LoginModeRegister, "Miner", "parol123", "web-dev-p2d")
+	time.Sleep(300 * time.Millisecond) // cooldown reset
+
+	// oyunçu spawn platformasının (daş, 3 vuruş) üstündə dayanır
+	tx, ty := standTile(t, conn)
+	if tx != 50 || ty != 46 {
+		t.Fatalf("spawn platformunda olmalıdır: (%d,%d)", tx, ty)
+	}
+
+	punch := func(seq uint32) {
+		wsSend(t, conn, protocol.Punch{SessionID: sessID, Seq: seq, TileX: tx, TileY: ty, Layer: protocol.LayerFG}.Encode())
+		time.Sleep(250 * time.Millisecond)
+	}
+	punch(1)
+	td1 := wsReadUntil(t, conn, protocol.S2CTileDamage, 3*time.Second)
+	d1, _ := protocol.DecodeTileDamage(td1)
+	if d1.Damage != 33 {
+		t.Fatalf("ilk zərbə 33%% çat göstərməlidir: %+v", d1)
+	}
+	punch(2)
+	td2 := wsReadUntil(t, conn, protocol.S2CTileDamage, 3*time.Second)
+	d2, _ := protocol.DecodeTileDamage(td2)
+	if d2.Damage != 66 {
+		t.Fatalf("ikinci zərbə 66%% çat göstərməlidir: %+v", d2)
+	}
+
+	// 5 saniyə toxunma → çatlar sıfırlanır (TileDamage 0 broadcast)
+	time.Sleep(6 * time.Second)
+	td0 := wsReadUntil(t, conn, protocol.S2CTileDamage, 5*time.Second)
+	d0, _ := protocol.DecodeTileDamage(td0)
+	if d0.Damage != 0 {
+		t.Fatalf("zədə 5 saniyədən sonra sıfırlanmalıdır: %+v", d0)
+	}
+
+	// resetdən sonra zərbə yenidən 33%-dən başlayır
+	punch(3)
+	td3 := wsReadUntil(t, conn, protocol.S2CTileDamage, 3*time.Second)
+	d3, _ := protocol.DecodeTileDamage(td3)
+	if d3.Damage != 33 {
+		t.Fatalf("resetdən sonra zərbə 33%%-dən başlamalıdır: %+v", d3)
+	}
+}
+
+// --- Part 2: lava hazard ------------------------------------------------------
+
+// Lava hovuzına girmək: zərər + itələmə (PlayerEffect) gəlməlidir.
+func TestLavaHazard(t *testing.T) {
+	srv, _ := newTestServer(t)
+	conn := wsDial(t, srv)
+	sessID, _ := loginWS(t, conn, protocol.LoginModeRegister, "Walker", "parol123", "web-dev-p2e")
+
+	// qapıdan (col 50) sola lava hovuzuna (col 20-23) doğru gəz (~30 tile)
+	for i := 0; i < 480; i++ {
+		wsSend(t, conn, protocol.Input{SessionID: sessID, Seq: uint32(i + 1), Mask: protocol.InputLeft}.Encode())
+		time.Sleep(time.Second / 50)
+	}
+	// lava xanasına düşəndə PlayerEffect gəlməlidir
+	eff := wsReadUntil(t, conn, protocol.S2CPlayerEffect, 8*time.Second)
+	pe, _ := protocol.DecodePlayerEffect(eff)
+	if pe.Effect != 1 || pe.Value == 0 {
+		t.Fatalf("lava effekti yanlışdır: %+v", pe)
 	}
 }

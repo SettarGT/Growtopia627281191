@@ -37,6 +37,7 @@ func main() {
 		bans     store.HWIDBans
 		worlds   store.Worlds
 		presence store.Presence
+		invs     store.Inventory
 		pgCloser func()
 	)
 	if cfg.DatabaseURL != "" {
@@ -46,9 +47,9 @@ func main() {
 		if err != nil {
 			log.Error("postgres init failed, falling back to dev file store", "err", err)
 		} else {
-			users, bans, worlds = pg, pg, pg
+			users, bans, worlds, invs = pg, pg, pg, pg
 			pgCloser = pg.Close
-			log.Info("postgres connected", "schema", "auto-migrated")
+			log.Info("postgres connected", "schema", "auto-migrated (incl. inventory)")
 		}
 	}
 	if users == nil {
@@ -57,7 +58,7 @@ func main() {
 			log.Error("dev file store init failed", "err", err)
 			os.Exit(1)
 		}
-		users, bans, worlds = fs, fs, fs
+		users, bans, worlds, invs = fs, fs, fs, fs
 		log.Warn("dev mode: using file-backed store (no DATABASE_URL set)",
 			"dir", cfg.DataDir)
 	}
@@ -77,7 +78,7 @@ func main() {
 		log.Warn("dev mode: in-memory presence (no REDIS_ADDR set)")
 	}
 
-	srv := server.New(cfg, log, ring, users, bans, worlds, presence)
+	srv := server.New(cfg, log, ring, users, bans, worlds, presence, invs)
 	if err := srv.Start(); err != nil {
 		log.Error("server start failed", "err", err)
 		os.Exit(1)

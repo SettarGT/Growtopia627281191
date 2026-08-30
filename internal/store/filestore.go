@@ -27,6 +27,9 @@ type FileStore struct {
 
 	bans map[string]banRow
 
+	invMu sync.Mutex
+	inv   map[int64]map[byte]uint16 // userID -> item stacks
+
 	presenceMu sync.Mutex
 	online     map[int64]string // userID -> world
 }
@@ -57,6 +60,7 @@ func NewFileStore(dir string) (*FileStore, error) {
 		byID:   map[int64]User{},
 		nextID: 1,
 		bans:   map[string]banRow{},
+		inv:    map[int64]map[byte]uint16{},
 		online: map[int64]string{},
 	}
 	if err := fs.load(); err != nil {
@@ -65,9 +69,10 @@ func NewFileStore(dir string) (*FileStore, error) {
 	return fs, nil
 }
 
-func (fs *FileStore) usersPath() string  { return filepath.Join(fs.dir, "users.json") }
-func (fs *FileStore) bansPath() string   { return filepath.Join(fs.dir, "bans.json") }
-func (fs *FileStore) worldsDir() string  { return filepath.Join(fs.dir, "worlds") }
+func (fs *FileStore) usersPath() string { return filepath.Join(fs.dir, "users.json") }
+func (fs *FileStore) bansPath() string  { return filepath.Join(fs.dir, "bans.json") }
+func (fs *FileStore) invPath() string   { return filepath.Join(fs.dir, "inventory.json") }
+func (fs *FileStore) worldsDir() string { return filepath.Join(fs.dir, "worlds") }
 
 func (fs *FileStore) load() error {
 	if b, err := os.ReadFile(fs.usersPath()); err == nil {
@@ -86,6 +91,11 @@ func (fs *FileStore) load() error {
 	}
 	if b, err := os.ReadFile(fs.bansPath()); err == nil {
 		if err := json.Unmarshal(b, &fs.bans); err != nil {
+			return err
+		}
+	}
+	if b, err := os.ReadFile(fs.invPath()); err == nil {
+		if err := json.Unmarshal(b, &fs.inv); err != nil {
 			return err
 		}
 	}
@@ -173,6 +183,36 @@ func (fs *FileStore) HWIDOfUser(_ context.Context, username string) (string, err
 		return "", ErrNotFound
 	}
 	return u.LastHWID, nil
+}
+
+// ---- Inventory ----
+
+// LoadInventory reads the persisted item stacks of an account.
+func (fs *FileStore) LoadInventory(_ context.Context, userID int64) (map[byte]uint16, error) {
+	fs.invMu.Lock()
+	defer fs.invMu.Unlock()
+	inv, ok := fs.inv[userID]
+	if !ok {
+		return nil, nil
+	}
+	out := make(map[byte]uint16, len(inv))
+	for k, v := range inv {
+		out[k] = v
+	}
+	return out, nil
+}
+
+// SaveInventory persists the item stacks of an account.
+func (fs *FileStore) SaveInventory(_ context.Context, userID int64, inv map[byte]uint16) error {
+	fs.invMu.Lock()
+	cp := make(map[byte]uint16, len(inv))
+	for k, v := range inv {
+		cp[k] = v
+	}
+	fs.inv[userID] = cp
+	b, _ := json.MarshalIndent(fs.inv, "", " ")
+	fs.invMu.Unlock()
+	return os.WriteFile(fs.invPath(), b, 0o644)
 }
 
 // ---- HWIDBans ----

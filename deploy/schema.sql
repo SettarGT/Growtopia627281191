@@ -8,7 +8,8 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,             -- Argon2id PHC sətri
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_login_at TIMESTAMPTZ,
-    last_hwid     TEXT                       -- cihaz əlaqəsi (ban üçün)
+    last_hwid     TEXT,                      -- cihaz əlaqəsi (ban üçün)
+    inventory     TEXT NOT NULL DEFAULT ''   -- item stack-ləri (JSON: {"1":20,...})
 );
 CREATE INDEX IF NOT EXISTS idx_users_hwid ON users(last_hwid);
 
@@ -22,7 +23,7 @@ CREATE TABLE IF NOT EXISTS hwid_bans (
 CREATE TABLE IF NOT EXISTS worlds (
     name       TEXT PRIMARY KEY,
     owner_id   BIGINT,
-    data       BYTEA NOT NULL,               -- zlib blob: [u16 w][u16 h][tiles]
+    data       BYTEA NOT NULL,               -- zlib blob v2: [u16 w][u16 h][u8 3][fg][bg][overlay]
     revision   BIGINT NOT NULL DEFAULT 1,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );

@@ -22,30 +22,45 @@ import (
 
 // Client -> Server
 const (
-	C2SLogin  byte = 0x01 // register / login / token authentication
-	C2SInput  byte = 0x02 // 30 Hz movement intent (input mask, NOT position)
-	C2SPing   byte = 0x03 // RTT measurement
-	C2SPunch  byte = 0x04 // block punch intent
-	C2SLogout byte = 0x05 // graceful disconnect
+	C2SLogin    byte = 0x01 // register / login / token authentication
+	C2SInput    byte = 0x02 // 30 Hz movement intent (input mask, NOT position)
+	C2SPing     byte = 0x03 // RTT measurement
+	C2SPunch    byte = 0x04 // block punch intent (grid coords + layer)
+	C2SLogout   byte = 0x05 // graceful disconnect
+	C2SPlace    byte = 0x06 // place a block from the inventory (grid coords)
+	C2SDropItem byte = 0x07 // throw an item out of the inventory
 )
 
 // Server -> Client
 const (
-	S2CLoginOK     byte = 0x81
-	S2CLoginFail   byte = 0x82
-	S2CSnapshot    byte = 0x83
-	S2CPong        byte = 0x84
-	S2CBlockUpdate byte = 0x85
-	S2CKick        byte = 0x86
-	S2CWorldData   byte = 0x87
+	S2CLoginOK      byte = 0x81
+	S2CLoginFail    byte = 0x82
+	S2CSnapshot     byte = 0x83
+	S2CPong         byte = 0x84
+	S2CBlockUpdate  byte = 0x85
+	S2CKick         byte = 0x86
+	S2CWorldData    byte = 0x87
+	S2CTileDamage   byte = 0x88 // block damage state (cracks) broadcast
+	S2CDropSpawn    byte = 0x89 // a floating item appeared
+	S2CDropRemove   byte = 0x8A // a floating item was picked up / despawned
+	S2CInventory    byte = 0x8B // full inventory state for a player
+	S2CPlayerEffect byte = 0x8C // hazard hit / knockback feedback
 )
 
 // ---------------------------------------------------------------------------
 // Shared constants
 // ---------------------------------------------------------------------------
 
+// Tile layer constants (same semantics as the game package; duplicated here
+// to avoid an import cycle).
 const (
-	ProtocolVersion uint16 = 1
+	LayerFG      byte = 0
+	LayerBG      byte = 1
+	LayerOverlay byte = 2
+)
+
+const (
+	ProtocolVersion uint16 = 2
 
 	MinUsernameLen = 3
 	MaxUsernameLen = 16
@@ -94,6 +109,7 @@ const (
 	StateFacingRight byte = 1 << 0
 	StateOnGround    byte = 1 << 1
 	StateMoving      byte = 1 << 2
+	StateDrop        byte = 1 << 7 // entity is a floating item, Extra = item id
 )
 
 // ErrMalformed is returned when a packet cannot be decoded.
@@ -354,11 +370,12 @@ type Punch struct {
 	Seq       uint32
 	TileX     uint16
 	TileY     uint16
+	Layer     byte // 0=foreground, 1=background, 2=overlay
 }
 
 // Encode serializes the punch packet.
 func (p Punch) Encode() []byte {
-	return NewWriter(C2SPunch).U32(p.SessionID).U32(p.Seq).U16(p.TileX).U16(p.TileY).Packet()
+	return NewWriter(C2SPunch).U32(p.SessionID).U32(p.Seq).U16(p.TileX).U16(p.TileY).U8(p.Layer).Packet()
 }
 
 // DecodePunch parses a C2SPunch payload.
@@ -381,6 +398,94 @@ func DecodePunch(b []byte) (*Punch, error) {
 		return nil, err
 	}
 	if p.TileY, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.Layer, err = r.U8(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// Place is the block placement intent packet (C2SPlace). Grid coordinates
+// only — the server re-validates reach, emptiness and inventory.
+type Place struct {
+	SessionID uint32
+	Seq       uint32
+	TileX     uint16
+	TileY     uint16
+	Layer     byte
+	ItemID    byte
+}
+
+// Encode serializes the place packet.
+func (p Place) Encode() []byte {
+	return NewWriter(C2SPlace).U32(p.SessionID).U32(p.Seq).U16(p.TileX).U16(p.TileY).U8(p.Layer).U8(p.ItemID).Packet()
+}
+
+// DecodePlace parses a C2SPlace payload.
+func DecodePlace(b []byte) (*Place, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2SPlace {
+		return nil, fmt.Errorf("%w: expected C2SPlace, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &Place{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.Seq, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.TileX, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.TileY, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.Layer, err = r.U8(); err != nil {
+		return nil, err
+	}
+	if p.ItemID, err = r.U8(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// DropItem throws items out of the inventory (C2SDropItem).
+type DropItem struct {
+	SessionID uint32
+	Seq       uint32
+	ItemID    byte
+	Count     byte
+}
+
+// Encode serializes the drop-item packet.
+func (p DropItem) Encode() []byte {
+	return NewWriter(C2SDropItem).U32(p.SessionID).U32(p.Seq).U8(p.ItemID).U8(p.Count).Packet()
+}
+
+// DecodeDropItem parses a C2SDropItem payload.
+func DecodeDropItem(b []byte) (*DropItem, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2SDropItem {
+		return nil, fmt.Errorf("%w: expected C2SDropItem, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &DropItem{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.Seq, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.ItemID, err = r.U8(); err != nil {
+		return nil, err
+	}
+	if p.Count, err = r.U8(); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -470,12 +575,13 @@ func (p WorldData) Encode() []byte {
 	return w.Bytes(p.Zlib).Packet()
 }
 
-// Entity is one remote player in a snapshot.
+// Entity is one remote player or floating item in a snapshot.
 type Entity struct {
 	ID    uint32
 	X     int16
 	Y     int16
 	State byte
+	Extra byte // item id when State has StateDrop set
 }
 
 // Snapshot is the authoritative world state broadcast (S2CSnapshot).
@@ -501,7 +607,7 @@ func (p Snapshot) Encode() []byte {
 	w.U16(uint16(n))
 	for i := 0; i < n; i++ {
 		e := &p.Entities[i]
-		w.U32(e.ID).I16(e.X).I16(e.Y).U8(e.State)
+		w.U32(e.ID).I16(e.X).I16(e.Y).U8(e.State).U8(e.Extra)
 	}
 	return w.Packet()
 }
@@ -557,6 +663,9 @@ func DecodeSnapshot(b []byte) (*Snapshot, error) {
 			if e.State, err = r.U8(); err != nil {
 				return nil, err
 			}
+			if e.Extra, err = r.U8(); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return p, nil
@@ -574,16 +683,17 @@ func (p Pong) Encode() []byte {
 }
 
 // BlockUpdate informs clients that a tile changed (break confirm or
-// prediction rollback / rejection).
+// prediction rollback / rejection). Layer: 0=fg, 1=bg, 2=overlay.
 type BlockUpdate struct {
 	TileX   uint16
 	TileY   uint16
+	Layer   byte
 	BlockID byte
 }
 
 // Encode serializes the block-update packet.
 func (p BlockUpdate) Encode() []byte {
-	return NewWriter(S2CBlockUpdate).U16(p.TileX).U16(p.TileY).U8(p.BlockID).Packet()
+	return NewWriter(S2CBlockUpdate).U16(p.TileX).U16(p.TileY).U8(p.Layer).U8(p.BlockID).Packet()
 }
 
 // DecodeBlockUpdate parses a S2CBlockUpdate payload.
@@ -602,10 +712,201 @@ func DecodeBlockUpdate(b []byte) (*BlockUpdate, error) {
 	if p.TileY, err = r.U16(); err != nil {
 		return nil, err
 	}
+	if p.Layer, err = r.U8(); err != nil {
+		return nil, err
+	}
 	if p.BlockID, err = r.U8(); err != nil {
 		return nil, err
 	}
 	return p, nil
+}
+
+// TileDamage broadcasts the damage state of a tile (crack overlay).
+// Damage is 0..100 percent; 0 means fully healed (cracks cleared).
+type TileDamage struct {
+	TileX   uint16
+	TileY   uint16
+	Layer   byte
+	Damage  byte // 0-100
+}
+
+// Encode serializes the tile-damage packet.
+func (p TileDamage) Encode() []byte {
+	return NewWriter(S2CTileDamage).U16(p.TileX).U16(p.TileY).U8(p.Layer).U8(p.Damage).Packet()
+}
+
+// DropSpawn announces a new floating item in the world.
+type DropSpawn struct {
+	DropID uint32
+	ItemID byte
+	Count  byte
+	X      int16
+	Y      int16
+}
+
+// Encode serializes the drop-spawn packet.
+func (p DropSpawn) Encode() []byte {
+	return NewWriter(S2CDropSpawn).U32(p.DropID).U8(p.ItemID).U8(p.Count).I16(p.X).I16(p.Y).Packet()
+}
+
+// DropRemove announces a floating item vanished (picked up or despawned).
+type DropRemove struct {
+	DropID uint32
+}
+
+// Encode serializes the drop-remove packet.
+func (p DropRemove) Encode() []byte {
+	return NewWriter(S2CDropRemove).U32(p.DropID).Packet()
+}
+
+// Inventory is the full inventory state of the receiving player.
+type Inventory struct {
+	Slots []InventorySlot
+}
+
+// InventorySlot is one item stack.
+type InventorySlot struct {
+	ItemID byte
+	Count  uint16
+}
+
+// Encode serializes the inventory packet.
+func (p Inventory) Encode() []byte {
+	w := NewWriter(S2CInventory).U8(byte(len(p.Slots)))
+	for i := range p.Slots {
+		w.U8(p.Slots[i].ItemID).U16(p.Slots[i].Count)
+	}
+	return w.Packet()
+}
+
+// DecodeTileDamage parses an S2CTileDamage payload.
+func DecodeTileDamage(b []byte) (*TileDamage, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CTileDamage {
+		return nil, fmt.Errorf("%w: expected S2CTileDamage, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &TileDamage{}
+	if p.TileX, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.TileY, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.Layer, err = r.U8(); err != nil {
+		return nil, err
+	}
+	if p.Damage, err = r.U8(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// DecodeDropSpawn parses an S2CDropSpawn payload.
+func DecodeDropSpawn(b []byte) (*DropSpawn, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CDropSpawn {
+		return nil, fmt.Errorf("%w: expected S2CDropSpawn, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &DropSpawn{}
+	if p.DropID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.ItemID, err = r.U8(); err != nil {
+		return nil, err
+	}
+	if p.Count, err = r.U8(); err != nil {
+		return nil, err
+	}
+	if p.X, err = r.I16(); err != nil {
+		return nil, err
+	}
+	if p.Y, err = r.I16(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// DecodeDropRemove parses an S2CDropRemove payload.
+func DecodeDropRemove(b []byte) (*DropRemove, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CDropRemove {
+		return nil, fmt.Errorf("%w: expected S2CDropRemove, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &DropRemove{}
+	if p.DropID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// DecodeInventory parses an S2CInventory payload.
+func DecodeInventory(b []byte) (*Inventory, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CInventory {
+		return nil, fmt.Errorf("%w: expected S2CInventory, got 0x%02x", ErrMalformed, r.ID())
+	}
+	n, err := r.U8()
+	if err != nil {
+		return nil, err
+	}
+	p := &Inventory{Slots: make([]InventorySlot, 0, n)}
+	for i := 0; i < int(n); i++ {
+		var slot InventorySlot
+		if slot.ItemID, err = r.U8(); err != nil {
+			return nil, err
+		}
+		if slot.Count, err = r.U16(); err != nil {
+			return nil, err
+		}
+		p.Slots = append(p.Slots, slot)
+	}
+	return p, nil
+}
+
+// DecodePlayerEffect parses an S2CPlayerEffect payload.
+func DecodePlayerEffect(b []byte) (*PlayerEffect, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CPlayerEffect {
+		return nil, fmt.Errorf("%w: expected S2CPlayerEffect, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &PlayerEffect{}
+	if p.EntityID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.Effect, err = r.U8(); err != nil {
+		return nil, err
+	}
+	if p.Value, err = r.U8(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// PlayerEffect is a visual/gameplay effect on a player (hazard hit...).
+type PlayerEffect struct {
+	EntityID uint32
+	Effect   byte // 1 = hazard damage
+	Value    byte
+}
+
+// Encode serializes the player-effect packet.
+func (p PlayerEffect) Encode() []byte {
+	return NewWriter(S2CPlayerEffect).U32(p.EntityID).U8(p.Effect).U8(p.Value).Packet()
 }
 
 // FailMsg returns a human readable message for a failure code.

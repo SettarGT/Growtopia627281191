@@ -45,6 +45,7 @@ type Server struct {
 	bans     store.HWIDBans
 	worlds   store.Worlds
 	presence store.Presence
+	invs     store.Inventory  // may be nil (RAM-only inventories)
 	hwidOf   store.HWIDLookup // nil when the backend cannot resolve it
 
 	auth  *auth.Manager
@@ -68,9 +69,10 @@ type Server struct {
 	upgrader websocket.Upgrader
 }
 
-// New builds the server from configuration and stores.
+// New builds the server from configuration and stores. invs may be nil.
 func New(cfg *config.Config, log *slog.Logger, ring *LogRing,
-	users store.Users, bans store.HWIDBans, worlds store.Worlds, presence store.Presence) *Server {
+	users store.Users, bans store.HWIDBans, worlds store.Worlds, presence store.Presence,
+	invs store.Inventory) *Server {
 
 	s := &Server{
 		cfg:      cfg,
@@ -81,6 +83,7 @@ func New(cfg *config.Config, log *slog.Logger, ring *LogRing,
 		bans:     bans,
 		worlds:   worlds,
 		presence: presence,
+		invs:     invs,
 		sessions: map[uint32]*Session{},
 		udpByAddr: map[string]*Session{},
 		startAt:  time.Now(),
@@ -103,7 +106,7 @@ func New(cfg *config.Config, log *slog.Logger, ring *LogRing,
 		MemoryMB: cfg.Argon2MemoryMB,
 		Threads:  cfg.Argon2Threads,
 	})
-	s.games = game.NewManager(worlds, log, game.Options{
+	s.games = game.NewManager(worlds, invs, log, game.Options{
 		SimRate:       cfg.SimRate,
 		SnapshotEvery: cfg.SnapshotEvery,
 		SaveInterval:  cfg.SaveInterval,
@@ -288,6 +291,30 @@ func (s *Server) handlePacket(sess *Session, data []byte) {
 		}
 		s.games.PushPunch(sess.room, sess, *p)
 
+	case protocol.C2SPlace:
+		p, err := protocol.DecodePlace(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		if sess.kind == "udp" && p.SessionID != sess.id {
+			s.stats.spoofed.Add(1)
+			return
+		}
+		s.games.PushPlace(sess.room, sess, *p)
+
+	case protocol.C2SDropItem:
+		p, err := protocol.DecodeDropItem(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		if sess.kind == "udp" && p.SessionID != sess.id {
+			s.stats.spoofed.Add(1)
+			return
+		}
+		s.games.PushDropItem(sess.room, sess, *p)
+
 	case protocol.C2SLogout:
 		s.log.Info("client logged out", "user", sess.username)
 		sess.Close()
@@ -303,7 +330,7 @@ func (s *Server) doWSLogin(sess *Session, data []byte) {
 	pkt, err := protocol.DecodeLogin(data)
 	if err != nil {
 		sess.loginInFlight.Store(false)
-		s.log.Error("DEBUG decode login failed", "err", err, "len", len(data), "first", fmt.Sprintf("%02x", data[0]))
+		s.log.Debug("login packet decode failed", "err", err)
 		s.kickSession(sess, protocol.FailProtocol, "login paketi xətalı")
 		return
 	}

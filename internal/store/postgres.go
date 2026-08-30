@@ -20,8 +20,10 @@ CREATE TABLE IF NOT EXISTS users (
 	password_hash TEXT NOT NULL,
 	created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
 	last_login_at TIMESTAMPTZ,
-	last_hwid     TEXT
+	last_hwid     TEXT,
+	inventory     TEXT NOT NULL DEFAULT ''
 );
+ALTER TABLE users ADD COLUMN IF NOT EXISTS inventory TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_users_hwid ON users(last_hwid);
 
 CREATE TABLE IF NOT EXISTS hwid_bans (
@@ -139,6 +141,34 @@ func (p *PGStore) HWIDOfUser(ctx context.Context, username string) (string, erro
 		return "", nil
 	}
 	return *hwid, nil
+}
+
+// ---- Inventory ----
+
+// LoadInventory reads the persisted item stacks of an account.
+func (p *PGStore) LoadInventory(ctx context.Context, userID int64) (map[byte]uint16, error) {
+	row := p.pool.QueryRow(ctx, `SELECT inventory FROM users WHERE id = $1`, userID)
+	var raw *string
+	if err := row.Scan(&raw); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if raw == nil || *raw == "" {
+		return nil, nil
+	}
+	return decodeInventoryJSON(*raw)
+}
+
+// SaveInventory upserts the item stacks of an account.
+func (p *PGStore) SaveInventory(ctx context.Context, userID int64, inv map[byte]uint16) error {
+	raw, err := encodeInventoryJSON(inv)
+	if err != nil {
+		return err
+	}
+	_, err = p.pool.Exec(ctx, `UPDATE users SET inventory = $2 WHERE id = $1`, userID, raw)
+	return err
 }
 
 // ---- HWIDBans ----

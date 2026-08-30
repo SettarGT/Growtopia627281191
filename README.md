@@ -1,17 +1,17 @@
-# GT CORE — Server-Authoritative MMO Onurğası (PART 1)
+# GT CORE — Server-Authoritative MMO Onurğası (PART 1 + PART 2)
 
-Bu layihə **Texniki İş Tapşırığı — Part 1**-in tam funksional həllidir:
-mərkəzi arxitektura, şəbəkə (networking), verilənlər bazası və təhlükəsizlik.
-Heç bir vizual dizayn və ya oyun mexanikası yoxdur — yalnız **ağ ekran və
-kublardan ibarət test mühiti** (milestone tələbi kimi).
+Bu layihə **Texniki İş Tapşırığı**nin Part 1 (mərkəzi arxitektura, şəbəkə,
+verilənlər bazası, təhlükəsizlik) və Part 2 (blok dünyası: qatlaşmış
+grid, qırma/drop/inventar, hazard) həllidir.
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │  Dil:        Go 1.22 (multi-threaded, GC donmaları < 1ms)       │
-│  Protokol:   UDP + WebSocket, ikisi də BAYT səviyyəsində        │
+│  Protokol:   UDP + WebSocket, ikisi də BAYT səviyyəsində (v2)   │
 │  Baza:       PostgreSQL (davamlı data) + Redis (canlı data)     │
 │  Təhlükəsizlik: Argon2id + JWT + HWID ban + Rate Limiting       │
 │  Simulyasiya: 30Hz server-authoritative, client prediction      │
+│  Part 2:     100×60 × 3-layer dünya, hits sistemi, drop/inventar│
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -76,20 +76,33 @@ canlı statistika göstərir — UDP yolunun işlədiyinin sübutu.
 
 ## Milestone qəbul testi (sifarişçi üçün addım-addım)
 
+### Part 1 (onurğa)
+
 1. **İki (və ya daha çox) kompyuterdən** test mühitinə daxil olun
    (brauzer, 2 tab da işləyir) — `http://<server>:8080/`
-2. Hər birində hesab yaradın (qeydiyyat) — kublar ağ ekranda görünəcək
+2. Hər birində hesab yaradın (qeydiyyat) — oyunçular dünyada görünəcək
 3. **A/D** ilə hərəkət edin — digər ekranda eyni vaxtda görünür (30 snapshot/san)
 4. HUD-da **PING** və server avtoritet təsdiqini izləyin
 5. **"Speedhack simulyasiya"** düyməsini yandırın — kub irəli atılır və server
    tərəfindən **geri çəkilir** (rubberband sayğacı artır)
-6. Bloklara 3 dəfə kliklə vurub qırın; **"Uzaqdan vurma hacki"** ilə uzaq
-   bloka vurğunca blokun **yerinə qayıtdığını** görün
-7. `http://<server>:8080/status` panelində canlı log, paket/san,
+6. `http://<server>:8080/status` panelində canlı log, paket/san,
    sessiya siyahısı və save statistikasını görün
-8. Server terminalında gələn paketlərin loglandığını yoxlayın
 
-Ətraflı: `docs/MILESTONE.md`
+### Part 2 (blok dünyası)
+
+7. Qeydiyyatdan sonra **hotbar**-da StarterKit görünür: 20 torpaq, 10 daş,
+   2 lava, 10 divar
+8. **Sol klik** ilə bloq qırın: torpaq 1 zərbə, daş 3, obsidian 10 —
+   zərbələr arası **çatlar** görünür, 5 saniyə gözləsəniz çatlar yox olur
+9. Qırılan blok **item kimi yerə düşür**, maqnitlə yığılır və hotbar-da
+   sayı artır; **Q** ilə itemi geri yerə ata bilərsiniz
+10. **1-9** ilə item seçib **sağ klik** ilə boş xanaya qoyun (divar itemi
+    arxa plana gedir); öz üstünə qoymaq mümkün deyil
+11. **Lava** hovuzlarına diqqət — qırmızı flash + itələmə
+12. **"Uzaqdan vurma hacki"** açıq ikən uzaq bloka vurun — blok qırılır
+    kimi görünür, amma server rədd edir → blok **yerinə qayıdır**
+
+Ətraflı: `docs/MILESTONE.md`, `docs/MILESTONE-PART2.md`
 
 ---
 
@@ -100,9 +113,9 @@ go test ./...
 ```
 
 * `internal/protocol` — bütün paketlərin encode/decode roundtrip + pozulmuş paketlərin rəddi
-* `internal/game` — **sürət limiti testi** (10 saniyə davamlı hərəkət → maks. 30 blok), cazibə, divar toqquşması, blob roundtrip
+* `internal/game` — **sürət limiti testi** (10 saniyə davamlı hərəkət → maks. 30 blok), cazibə, divar toqquşması, 3-layer blob roundtrip + v1 miqrasiya, blok reyestri
 * `internal/auth` — Argon2 hash/verify, JWT (oğurlanmış token rəddi, vaxt bitməsi), rate limiter
-* `internal/server` — **E2E**: WS + UDP login, server-authoritative hərəkət, iki klientin bir-birini görməsi, punch rollback, rate-limit kick, HWID ban, token reconnect, world save persistence
+* `internal/server` — **E2E**: WS + UDP login, server-authoritative hərəkət, iki klientin bir-birini görməsi, punch rollback, **place rəddləri, drop→maqnit→pickup, zədə reseti, lava hazard**, rate-limit kick, HWID ban, token reconnect, world save persistence
 
 ---
 
@@ -117,7 +130,7 @@ internal/auth/       Argon2id, JWT, HWID ban, brute-force limiti
 internal/ratelimit/  token bucket (paket seli qoruması)
 internal/store/      PostgreSQL, Redis, dev-fayl implementasiyaları
 internal/server/     transportlar, sessiyalar, status/admin HTTP
-webapp/static/       brauzer test klienti (ağ ekran + kublar) və status paneli
+webapp/static/       brauzer klienti (3-layer render, hotbar, çatlar, drop) və status paneli
 deploy/              docker-compose (postgres+redis+server), sxem
 docs/                arxitektura, protokol spesifikasiyası, milestone
 vendor/              asılılıqlar (offline build üçün)
@@ -128,4 +141,5 @@ scripts/             toolchain/vendor qurma skriptləri
 
 * `docs/ARCHITECTURE.md` — arxitektura, threading modeli, miqyaslanma yolu
 * `docs/PROTOCOL.md` — bayt-bayt protokol spesifikasiyası
-* `docs/MILESTONE.md` — qəbul testi və sübutlar
+* `docs/MILESTONE.md` — Part 1 qəbul testi və sübutlar
+* `docs/MILESTONE-PART2.md` — Part 2 qəbul testi və sübutlar

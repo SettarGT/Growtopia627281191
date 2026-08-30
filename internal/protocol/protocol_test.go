@@ -60,9 +60,13 @@ func TestSmallPackets(t *testing.T) {
 		t.Fatalf("pong should be 9 bytes, got %d", len(pg.Encode()))
 	}
 
-	bu := BlockUpdate{TileX: 55, TileY: 44, BlockID: BlockAirProbe}
-	if len(bu.Encode()) != 6 {
-		t.Fatalf("block update should be 6 bytes, got %d", len(bu.Encode()))
+	bu := BlockUpdate{TileX: 55, TileY: 44, Layer: 1, BlockID: BlockAirProbe}
+	if len(bu.Encode()) != 7 {
+		t.Fatalf("block update should be 7 bytes, got %d", len(bu.Encode()))
+	}
+	gotBU, err := DecodeBlockUpdate(bu.Encode())
+	if err != nil || gotBU.Layer != LayerBG || gotBU.BlockID != 0 {
+		t.Fatalf("block update roundtrip failed: %+v %v", gotBU, err)
 	}
 }
 

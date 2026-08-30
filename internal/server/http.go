@@ -106,6 +106,7 @@ func (s *Server) handleStatusJSON(w http.ResponseWriter, _ *http.Request) {
 		worlds = append(worlds, worldInfo(wi))
 	}
 	savesTotal, saveMs, saveRaw, saveBlob := s.games.SaveStats()
+	dropsSpawned, dropsPicked, placesOK, placesRej, punchesRej := s.games.DropStats()
 
 	resp := StatusJSON{
 		Uptime:         time.Since(s.startAt).Round(time.Second).String(),
@@ -130,6 +131,10 @@ func (s *Server) handleStatusJSON(w http.ResponseWriter, _ *http.Request) {
 		DroppedUDP:  s.stats.dropped.Load(),
 		Worlds:      worlds,
 		Saves:       saveInfo{Total: savesTotal, LastMs: saveMs, RawBytes: saveRaw, BlobBytes: saveBlob},
+		Drops: dropInfo{
+			Spawned: dropsSpawned, Picked: dropsPicked,
+			PlacesOK: placesOK, PlacesRejected: placesRej, PunchesRejected: punchesRej,
+		},
 		SessionList: views,
 		RecentLogs:  s.ring.Lines(80),
 		Runtime: runtimeInfo{

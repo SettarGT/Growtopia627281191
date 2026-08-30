@@ -77,6 +77,15 @@
     <div class="row"><span>Son blob (raw→zlib)</span><b id="blob">–</b></div>
     <div class="row"><span>Compression</span><b id="ratio" class="ok">–</b></div>
   </div>
+
+  <div class="panel">
+    <h2>Part 2: Drop / Place statistikası</h2>
+    <div class="row"><span>Drop yaradıldı (ümumi)</span><b id="dropSpawn" class="ok">0</b></div>
+    <div class="row"><span>Drop yığıldı (ümumi)</span><b id="dropPick" class="ok">0</b></div>
+    <div class="row"><span>Qəbul olunan place</span><b id="placeOK" class="ok">0</b></div>
+    <div class="row"><span>Rədd olunan place</span><b id="placeRej" class="warn">0</b></div>
+    <div class="row"><span>Rədd olunan punch (reach/vuruş)</span><b id="punchRej" class="warn">0</b></div>
+  </div>
 </div>
 
 <div class="panel" style="margin-bottom:12px">
@@ -159,8 +168,15 @@ async function tick() {
     // worlds
     const w = j.worlds.map(x =>
       `<div class="row"><span>${x.name} ${x.world_size}</span>
-        <span>oyunçu <b class="ok">${x.players}</b> · rev ${x.revision} ${x.dirty ? '· <span class="warn">dəyişiklik gözləyir</span>' : ''} · save ${x.last_save}</span>
+        <span>oyunçu <b class="ok">${x.players}</b> · drop <b>${x.drops}</b> · rev ${x.revision} ${x.dirty ? '· <span class="warn">dəyişiklik gözləyir</span>' : ''} · save ${x.last_save}</span>
       </div>`).join("");
+    if (j.drops) {
+      $("dropSpawn").textContent = j.drops.spawned.toLocaleString();
+      $("dropPick").textContent = j.drops.picked.toLocaleString();
+      $("placeOK").textContent = j.drops.places_ok.toLocaleString();
+      $("placeRej").textContent = j.drops.places_rejected.toLocaleString();
+      $("punchRej").textContent = j.drops.punches_rejected.toLocaleString();
+    }
     $("worlds").innerHTML = w || "<div class='row'><span>heç bir dünya yüklü deyil</span></div>";
     $("saves").textContent = `${j.saves.total} / ${j.saves.last_ms} ms`;
     $("blob").textContent = `${fmtBytes(j.saves.raw_bytes)} → ${fmtBytes(j.saves.blob_bytes)}`;

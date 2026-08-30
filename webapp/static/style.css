@@ -123,3 +123,44 @@ input:focus { border-color: var(--accent); }
   font-size: 12px; padding: 8px 16px; border-radius: 8px; z-index: 30;
 }
 .net-banner.err { background: var(--warn); }
+
+/* ======================= HOTBAR (Part 2) ======================= */
+.hotbar {
+  position: fixed;
+  left: 50%; bottom: 16px;
+  transform: translateX(-50%);
+  display: flex; gap: 6px;
+  z-index: 25;
+  pointer-events: auto;
+}
+.hotbar .slot {
+  position: relative;
+  width: 52px; height: 52px;
+  background: rgba(255,255,255,.94);
+  border: 2px solid var(--line);
+  border-radius: 10px;
+  cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 4px 14px rgba(0,0,0,.10);
+  transition: transform .08s ease, border-color .08s ease;
+}
+.hotbar .slot:hover { transform: translateY(-2px); }
+.hotbar .slot.sel { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(11,98,214,.25); }
+.hotbar .slot.empty {
+  cursor: default; width: auto; padding: 0 14px;
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+}
+.hotbar .swatch {
+  width: 28px; height: 28px;
+  border: 2px solid rgba(0,0,0,.55);
+  border-radius: 6px;
+}
+.hotbar .cnt {
+  position: absolute; right: 4px; bottom: 2px;
+  font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--ink);
+  text-shadow: 0 1px 0 #fff;
+}
+.hotbar .num {
+  position: absolute; left: 5px; top: 2px;
+  font-family: var(--mono); font-size: 9px; color: var(--muted);
+}

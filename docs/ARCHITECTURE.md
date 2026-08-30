@@ -1,4 +1,4 @@
-# ARXİTEKTURA — Texniki Dizayn Sənədi (Part 1)
+# ARXİTEKTURA — Texniki Dizayn Sənədi (Part 1 + Part 2)
 
 Bu sənəd TDD-nin 5 modulunun kodda HARADA və NECƏ həll olunduğunu izah edir
 və gələcək hissələr (Part 2+) üçün miqyaslanma yolunu göstərir.
@@ -29,7 +29,9 @@ və gələcək hissələr (Part 2+) üçün miqyaslanma yolunu göstərir.
                           │   │  · 30Hz server-authoritative   │    ││
                           │   │    fizika (öz goroutine-u)     │    ││
                           │   │  · input queue → sim → snapshot│    ││
-                          │   │  · blok zədəsi RAM-da          │    ││
+                          │   │  · punch/place → hits/zədə RAM │    ││
+                          │   │  · drop fizikası + maqnit      │    ││
+                          │   │  · inventar RAM + save         │    ││
                           │   │  · async save worker           │    ││
                           │   └────────────────────────────────┘    ││
                           │        │                  │              ││
@@ -130,19 +132,60 @@ oyunçu sayı ilə xətti ARTMIR (bax status panelində pps qrafiki).
 `BLOCK_UPDATE(0)` gəlirsə təsdiq, gəlmirsə 400ms sonra blok yerinə qayıdır
 (TDD: "server təsdiq etməsə, blok yenidən yerində peyda olmalıdır").
 
+## 4b. Part 2: qatlaşmış dünya, qırma/drop/inventar axını
+
+**Üç layer:** hər xana üç baytdan ibarətdir — foreground (qatı, collision),
+background (divarlar, collision-a girmir), overlay (qapı kimi obyektlər).
+Blob v2 = `[u16 w][u16 h][u8 3][fg][bg][ov]` (zlib) — eyni blob həm
+`WORLD_DATA` paketidir, həm bazadakı `worlds.data`. Köhnə v1 blob-lar
+uzunluq fərqi ilə tanınıb avtomatik miqrasiya olunur (bedrock çərçivə +
+qapı əlavə olunur).
+
+**Blok reyestri (`game/blocks.go`):** hər id üçün layer, solid-lik, hits
+(vuruş sayı), hazard, dropSelf. Server üçün AVTORİTET cədvəl; klient yalnız
+render üçün eyniləyir. Blok id-ləri eyni zamanda item id-ləridir.
+
+**Qırma axını (hamısı aktyor daxilində, sıfır mutex):**
+```
+C2S Punch ─▶ cooldown(200ms) + layer + reach(5×5) + hits yoxlaması
+        ├─ rədd  → BLOCK_UPDATE(cari id)  [klient rollback tetikləyir]
+        └─ qəbul → damage map RAM-da {hits, lastHit}
+                 ├─ hits < lazımlı → TILE_DAMAGE(faiz) broadcast [çatlar]
+                 └─ hits = lazımlı → blok = hava + DROP_SPAWN
+                                    (def.DropSelf item kimi düşür)
+5 saniyə toxunulmazsa → TILE_DAMAGE(0) [bərpa]
+```
+
+**Drop fizikası:** item 12px bədəndir — cazibə, tile collision, 40px
+maqnit radiusu (ən yaxın oyunçuya çəkilir), 22px pickup radiusu. **Pickup
+qərarını yalnız server verir**: bir drop-u yalnız BİR oyunçu qazanır,
+digərlərinə `DROP_REMOVE` gedir — iki klient eyni frame-də "götürdüm"
+desə belə dupe struktur olaraq mümkün deyil. Despawn 1 saat, dünya üzrə
+maks 200 drop.
+
+**Inventar:** `store.Inventory` interfeysi (PG: `users.inventory` JSON
+sütunu; file-store: `inventory.json`). Aktyorda RAM map; hər 5 saniyə və
+çıxışda save. Yeni hesaba StarterKit (20 torpaq, 10 daş, 2 lava, 10 divar)
+— placement/pickup demo dərhal işləsin.
+
+**Placement validasiyası (hamısı server tərəfində):** item inventarda
+varmı → layer düzgündürmü → xana boşdursa → FG üçün overlay da boşdur →
+solid blok heç bir oyunçunun AABB-si ilə kəsişmir (öz xanasına "divar
+hacki" qadağan). Hər pozuntu `BLOCK_UPDATE(cari)` ilə rədd edilir.
+
 ## 5. Verilənlər bazası (TDD §4)
 
 **PostgreSQL sxemi** (avtomatik miqrasiya olunur, `internal/store/postgres.go`):
 ```sql
 users(id, username, username_lc UNIQUE, password_hash, created_at,
-      last_login_at, last_hwid)          -- hesablar + cihaz əlaqəsi
+      last_login_at, last_hwid, inventory TEXT) -- hesablar + cihaz + itemlər
 hwid_bans(hwid PK, reason, banned_by, banned_at)   -- CIHAZ banları
 worlds(name PK, owner_id, data BYTEA, revision, updated_at)  -- 1 dünya = 1 sətir!
 ```
 
-**Binary Blobbing:** dünya → `[u16 w][u16 h][tiles...]` → **zlib** → `BYTEA`.
-100×54 dünya = 5,404 raw bayt → ~62 bayt (1.1%). 10,000 dünya ≈ 1MB baza
-həcmi. "6000 blok = 6000 sətir" yanaşması mövcud deyil.
+**Binary Blobbing:** dünya → `[u16 w][u16 h][u8 3][fg][bg][ov]` → **zlib** →
+`BYTEA`. 100×60×3-layer dünya = 18,005 raw bayt → ~400-900 bayt (məzamə görə).
+10,000 dünya ≈ 8MB baza həcmi. "6000 blok = 6000 sətir" yanaşması mövcud deyil.
 
 **RAM-əsaslı iş:** aktiv dünyanın bütün tiles-ları aktyorun yaddaşındadır.
 Blok vurma **heç bir baza sorğusu tetiklemir** — yalnız `damage map`
@@ -166,6 +209,10 @@ fallback-a düşür və dayanmır (graceful degradation). Klient ~150 sətirlik
 | Şifrə brute-force | istifadəçi üzrə 5 cəhd/20s bucket + mövcud olmayan hesabda da eyni vaxt yandırma (timing oracle yoxdur) | `internal/auth/service.go` |
 | Token oğurluğu | JWT HWID claim-i ilə bağlı — başqa cihazda `token device mismatch` | `internal/auth/jwt.go` |
 | Haker qayıdışı | HWID ban: cihaz ID-si bazada, YENİ hesabla da giriş qadağan | `store.HWIDBans` + `/admin/ban` |
+| Uzaqdan qırma / qoyma | reach = oyunçu tile-ından Çebışev ≤ 2 (5×5); server mövqeyi əsasında | `game/room.go inReach` |
+| Divar hacki (özünə qoyma) | placementdə oyunçu AABB overlap yoxlaması | `game/room.go playerOverlapsTile` |
+| Item dupe | pickup qərarı TƏK aktyorda; drop-u bir qalib alır | `game/room.go pickup` |
+| Inventar saxtakarlığı | say yalnız serverdə artır/azalır; klient yalnız `0x8B` alır | `game/room.go` |
 | Paket seli / DDoS | Token bucket 90 paket/san (burst 180) → anında kick + log | `internal/ratelimit` |
 | UDP spoofing | Hər UDP paketdə sessionId yoxlanılır (yalnış → sayılır + drop) | `server.handlePacket` |
 | Protokol pozuntusu | Naməlum paket ID / oversize / pozulmuş struktura → kick | `internal/protocol` |

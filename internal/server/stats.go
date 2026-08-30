@@ -122,6 +122,7 @@ type StatusJSON struct {
 	DroppedUDP    uint64           `json:"dropped_udp"`
 	Worlds        []worldInfo      `json:"worlds"`
 	Saves         saveInfo         `json:"saves"`
+	Drops         dropInfo         `json:"drops"`
 	SessionList   []SessionView    `json:"session_list"`
 	RecentLogs    []string         `json:"recent_logs"`
 	Runtime       runtimeInfo      `json:"runtime"`
@@ -131,11 +132,20 @@ type StatusJSON struct {
 type worldInfo struct {
 	Name      string `json:"name"`
 	Players   int    `json:"players"`
+	Drops     int    `json:"drops"`
 	Revision  int64  `json:"revision"`
 	Dirty     bool   `json:"dirty"`
 	Tick      uint32 `json:"tick"`
 	LastSave  string `json:"last_save"`
 	WorldSize string `json:"world_size"`
+}
+
+type dropInfo struct {
+	Spawned        int64 `json:"spawned"`
+	Picked         int64 `json:"picked"`
+	PlacesOK       int64 `json:"places_ok"`
+	PlacesRejected int64 `json:"places_rejected"`
+	PunchesRejected int64 `json:"punches_rejected"`
 }
 
 type saveInfo struct {

@@ -18,6 +18,7 @@ import (
 // which keeps the simulation independent from the network layer.
 type SessionRef interface {
 	ID() uint32
+	UserID() int64
 	Username() string
 	Token() string
 	Send(b []byte) bool // non-blocking enqueue to the outbound queue
@@ -34,6 +35,23 @@ type Options struct {
 	AOIRadius     float64 // pixels
 }
 
+// Drop physics/lifecycle constants (TDD Part 2 §4).
+const (
+	DropSize        = 12.0 // px, half = 6
+	DropGravity    = 1400.0
+	DropMaxFall    = 500.0
+	MagnetRadius   = 40.0 // "1 blokluğuna yaxınlaşdıqda" — maqnit effekt
+	PickupRadius   = 22.0
+	DropDespawn    = time.Hour // 1 saat sonra avtomatik silinir
+	MaxDropsInWorld = 200      // yaddaş qoruması: ən köhnə drop silinir
+	dropIDBase     = 0x40000000 // drop id-lər sessiya id-lərindən ayrılır
+
+	invSaveInterval = 5 * time.Second
+	hazardCooldown  = 600 * time.Millisecond
+	hazardKnockback = -520.0 // vy impulse
+	hazardDamage    = 5
+)
+
 // Manager owns all loaded worlds. Each world runs in its own goroutine
 // (actor model): all world state is owned by exactly one goroutine, so
 // there are no locks on the hot path and multiple worlds scale across
@@ -41,6 +59,7 @@ type Options struct {
 type Manager struct {
 	opts  Options
 	store store.Worlds
+	inv   store.Inventory // may be nil (RAM-only inventories)
 	log   *slog.Logger
 
 	mu    sync.RWMutex
@@ -53,10 +72,15 @@ type Manager struct {
 	lastSaveRaw    atomic.Int64
 	lastSaveBlob   atomic.Int64
 	lastSaveAtUnix atomic.Int64
+	dropsSpawned   atomic.Int64
+	dropsPicked    atomic.Int64
+	placesAccepted atomic.Int64
+	placesRejected atomic.Int64
+	punchesRejected atomic.Int64
 }
 
 // NewManager creates the world manager.
-func NewManager(st store.Worlds, log *slog.Logger, opts Options) *Manager {
+func NewManager(st store.Worlds, inv store.Inventory, log *slog.Logger, opts Options) *Manager {
 	if opts.SimRate <= 0 {
 		opts.SimRate = 30
 	}
@@ -66,13 +90,14 @@ func NewManager(st store.Worlds, log *slog.Logger, opts Options) *Manager {
 	if opts.AOIRadius <= 0 {
 		opts.AOIRadius = 48 * TileSize
 	}
-	return &Manager{opts: opts, store: st, log: log, rooms: map[string]*Room{}}
+	return &Manager{opts: opts, store: st, inv: inv, log: log, rooms: map[string]*Room{}}
 }
 
 // RoomInfo is a point-in-time copy of room status for observability.
 type RoomInfo struct {
 	Name      string `json:"name"`
 	Players   int    `json:"players"`
+	Drops     int    `json:"drops"`
 	Revision  int64  `json:"revision"`
 	Dirty     bool   `json:"dirty"`
 	Tick      uint32 `json:"tick"`
@@ -102,6 +127,11 @@ func (m *Manager) SaveStats() (int64, int64, int64, int64) {
 	return m.savesTotal.Load(), m.lastSaveMs.Load(), m.lastSaveRaw.Load(), m.lastSaveBlob.Load()
 }
 
+// DropStats reports (spawned total, picked total, places ok, places rejected).
+func (m *Manager) DropStats() (int64, int64, int64, int64, int64) {
+	return m.dropsSpawned.Load(), m.dropsPicked.Load(), m.placesAccepted.Load(), m.placesRejected.Load(), m.punchesRejected.Load()
+}
+
 // Join loads (or creates) a world and enqueues a join for the session.
 func (m *Manager) Join(worldName string, sess SessionRef) (*Room, error) {
 	for attempt := 0; attempt < 2; attempt++ {
@@ -121,7 +151,7 @@ func (m *Manager) Join(worldName string, sess SessionRef) (*Room, error) {
 				room.Run()
 			}()
 			m.log.Info("world loaded", "world", worldName, "revision", world.Revision,
-				"tiles", world.W*world.H)
+				"tiles", world.W*world.H, "layers", LayerCount)
 		}
 		m.mu.Unlock()
 
@@ -162,8 +192,23 @@ func (m *Manager) PushPunch(room *Room, sess SessionRef, p protocol.Punch) {
 	room.push(event{kind: evPunch, sess: sess, punch: p})
 }
 
-// Flush asks every loaded room to persist immediately (async, non-blocking
-// for players). Used by the admin "save now" endpoint.
+// PushPlace routes a placement intent into the owning room actor.
+func (m *Manager) PushPlace(room *Room, sess SessionRef, p protocol.Place) {
+	if room == nil {
+		return
+	}
+	room.push(event{kind: evPlace, sess: sess, place: p})
+}
+
+// PushDropItem routes an item-drop intent into the owning room actor.
+func (m *Manager) PushDropItem(room *Room, sess SessionRef, d protocol.DropItem) {
+	if room == nil {
+		return
+	}
+	room.push(event{kind: evDropItem, sess: sess, dropItem: d})
+}
+
+// Flush asks every loaded room to persist immediately (admin endpoint).
 func (m *Manager) Flush() {
 	m.mu.RLock()
 	rooms := make([]*Room, 0, len(m.rooms))
@@ -213,6 +258,7 @@ func (m *Manager) loadWorld(name string) (*World, error) {
 		return NewDefaultWorld(name), nil
 	}
 	world.Revision = rec.Revision
+	world.EnsureDoor()
 	return world, nil
 }
 
@@ -235,15 +281,19 @@ const (
 	evLeave
 	evInput
 	evPunch
+	evPlace
+	evDropItem
 	evFlush
 	evStop
 )
 
 type event struct {
-	kind  evKind
-	sess  SessionRef
-	input protocol.Input
-	punch protocol.Punch
+	kind     evKind
+	sess     SessionRef
+	input    protocol.Input
+	punch    protocol.Punch
+	place    protocol.Place
+	dropItem protocol.DropItem
 }
 
 type playerEnt struct {
@@ -253,15 +303,32 @@ type playerEnt struct {
 	lastMask  byte
 	lastSeq   uint32
 	lastPunch time.Time
+	lastPlace time.Time
+
+	inv      map[byte]uint16 // itemID -> count (actor-owned)
+	invDirty bool
+	invFound bool // had a persisted inventory
+
+	lastHazard time.Time
+	joinedAt   time.Time
+}
+
+type dropEnt struct {
+	id    uint32
+	item  byte
+	count uint16
+	x, y  float64
+	vx, vy float64
+	spawnedAt time.Time
 }
 
 type dmgEntry struct {
-	hits int
-	last time.Time
+	hits    int
+	lastHit time.Time
 }
 
-// Room is one loaded world actor. All fields below `mu` are owned by the
-// actor goroutine — no locks needed on the simulation path.
+// Room is one loaded world actor. All fields below are owned by the actor
+// goroutine — no locks needed on the simulation path.
 type Room struct {
 	name  string
 	world *World
@@ -270,18 +337,22 @@ type Room struct {
 
 	sessions map[uint32]SessionRef
 	players  map[uint32]*playerEnt
-	damage   map[int]dmgEntry
+	damage   map[int]dmgEntry // key: (layer<<28)|(y*W+x) — bounded by W,H ≤ 512
+	drops    map[uint32]*dropEnt
 
-	dirty       bool
-	lastSaveAt  time.Time
-	emptySince  time.Time
-	tick        uint32
-	simDT       float64
-	events      chan event
+	dirty      bool
+	lastSaveAt time.Time
+	emptySince time.Time
+	tick       uint32
+	simDT      float64
+	nextDropID uint32
+	events     chan event
 	stoppedFlag atomic.Bool
+	lastInvSave time.Time
 
 	// status atomics (read by /status.json handler)
 	statPlayers  atomic.Int32
+	statDrops    atomic.Int32
 	statTick     atomic.Uint32
 	statDirty    atomic.Bool
 	statRev      atomic.Int64
@@ -298,16 +369,18 @@ func (ErrClosed) Error() string { return "game: room closed" }
 
 func newRoom(m *Manager, world *World) *Room {
 	return &Room{
-		name:      world.Name,
-		world:     world,
-		mgr:       m,
-		log:       m.log.With("world", world.Name),
-		sessions:  map[uint32]SessionRef{},
-		players:   map[uint32]*playerEnt{},
-		damage:    map[int]dmgEntry{},
-		lastSaveAt: time.Now(),
-		simDT:     1.0 / float64(m.opts.SimRate),
-		events:    make(chan event, 1024),
+		name:        world.Name,
+		world:       world,
+		mgr:         m,
+		log:         m.log.With("world", world.Name),
+		sessions:    map[uint32]SessionRef{},
+		players:     map[uint32]*playerEnt{},
+		damage:      map[int]dmgEntry{},
+		drops:       map[uint32]*dropEnt{},
+		lastSaveAt:  time.Now(),
+		simDT:       1.0 / float64(m.opts.SimRate),
+		nextDropID:  dropIDBase,
+		events:      make(chan event, 1024),
 	}
 }
 
@@ -355,10 +428,12 @@ func (r *Room) Run() {
 			r.tick++
 			r.statTick.Store(r.tick)
 			r.simulate()
+			r.simulateDrops()
+			r.decayDamage()
+			r.maybeSaveInventories()
 			if r.tick%uint32(r.mgr.opts.SnapshotEvery) == 0 {
 				r.sendSnapshots()
 			}
-			r.decayDamage()
 			r.maybeSave(false)
 			if r.maybeUnload() {
 				return
@@ -392,11 +467,18 @@ func (r *Room) handle(ev event) bool {
 	case evPunch:
 		r.punch(ev.sess, ev.punch)
 		return false
+	case evPlace:
+		r.place(ev.sess, ev.place)
+		return false
+	case evDropItem:
+		r.dropItem(ev.sess, ev.dropItem)
+		return false
 	case evFlush:
 		r.forceSave()
 		return false
 	case evStop:
 		r.maybeSave(true)
+		r.saveAllInventories()
 		r.stoppedFlag.Store(true)
 		r.log.Info("world unloaded", "players", len(r.players), "revision", r.world.Revision)
 		return true
@@ -404,27 +486,24 @@ func (r *Room) handle(ev event) bool {
 	return false
 }
 
+// ---------------------------------------------------------------- join/leave
+
 func (r *Room) join(sess SessionRef) {
 	id := sess.ID()
 	if _, exists := r.sessions[id]; exists {
 		return
 	}
 
-	// spawn near the middle of the map with a small deterministic offset
-	col := r.world.W/2 + int(id)%15 - 7
-	if col < 1 {
-		col = 1
-	}
-	if col > r.world.W-2 {
-		col = r.world.W - 2
+	// spawn at the main door with a small deterministic offset
+	spawnX, spawnY := r.world.DoorSpawn()
+	spawnX += float64(int(id)%7-3) * 8.0
+	if spawnX < TileSize {
+		spawnX = TileSize
 	}
 	pl := &playerEnt{
-		name: sess.Username(),
-		state: PlayerState{
-			X:           float64(col)*TileSize + TileSize/2,
-			Y:           r.world.SurfaceY(col),
-			FacingRight: true,
-		},
+		name:     sess.Username(),
+		state:    PlayerState{X: spawnX, Y: spawnY, FacingRight: true},
+		joinedAt: time.Now(),
 	}
 	r.sessions[id] = sess
 	r.players[id] = pl
@@ -453,6 +532,31 @@ func (r *Room) join(sess SessionRef) {
 		r.log.Error("world blob encode failed", "err", err)
 	}
 
+	// inventory: load from the store, or grant the starter kit
+	pl.inv = map[byte]uint16{}
+	if r.mgr.inv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		inv, err := r.mgr.inv.LoadInventory(ctx, sess.UserID())
+		cancel()
+		if err != nil {
+			r.log.Warn("inventory load failed", "err", err, "user", pl.name)
+		} else if inv != nil {
+			pl.inv = inv
+			pl.invFound = true
+		}
+	}
+	if len(pl.inv) == 0 && !pl.invFound {
+		pl.inv = StarterKit()
+		pl.invDirty = true
+	}
+	r.sendInventory(sess, pl)
+
+	// existing floating items
+	for _, d := range r.drops {
+		sess.Send(protocol.DropSpawn{DropID: d.id, ItemID: d.item, Count: byte(d.count),
+			X: int16(math.Round(d.x)), Y: int16(math.Round(d.y))}.Encode())
+	}
+
 	r.log.Info("player joined", "user", pl.name, "entity", id, "transport", sess.Kind(),
 		"players", len(r.players))
 }
@@ -462,6 +566,7 @@ func (r *Room) remove(id uint32) {
 		delete(r.sessions, id)
 	}
 	if pl, ok := r.players[id]; ok {
+		r.saveInventory(pl, id)
 		delete(r.players, id)
 		r.log.Info("player left", "user", pl.name, "entity", id, "players", len(r.players))
 	}
@@ -471,9 +576,13 @@ func (r *Room) remove(id uint32) {
 	}
 }
 
+// ---------------------------------------------------------------- simulation
+
 // simulate advances every player by one fixed tick using only input intent.
+// It also runs the hazard (lava) check and the unstuck safety net.
 func (r *Room) simulate() {
-	for _, pl := range r.players {
+	now := time.Now()
+	for id, pl := range r.players {
 		consumed := 0
 		for len(pl.queue) > 0 {
 			// normally one input per tick; catch up to 4 when backlogged
@@ -491,16 +600,470 @@ func (r *Room) simulate() {
 			// no fresh input arrived in time: keep holding the last keys
 			pl.state.Step(pl.lastMask, r.world, r.simDT)
 		}
+		r.hazardCheck(id, pl, now)
+		r.unstuck(id, pl)
 	}
 }
 
+// hazardCheck applies lava damage + knockback when the player overlaps a
+// hazard tile (server-authoritative: the client cannot dodge this).
+func (r *Room) hazardCheck(id uint32, pl *playerEnt, now time.Time) {
+	if now.Sub(pl.lastHazard) < hazardCooldown {
+		return
+	}
+	const hw, hh = PlayerW/2, PlayerH/2
+	tx0 := int((pl.state.X - hw) / TileSize)
+	tx1 := int((pl.state.X + hw) / TileSize)
+	ty0 := int((pl.state.Y - hh) / TileSize)
+	ty1 := int((pl.state.Y + hh) / TileSize)
+	for ty := ty0; ty <= ty1; ty++ {
+		for tx := tx0; tx <= tx1; tx++ {
+			def, ok := Blocks[r.world.Tile(tx, ty)]
+			if ok && def.Hazard {
+				pl.lastHazard = now
+				// knockback: server-side impulse away from the hazard
+				pl.state.VY = hazardKnockback
+				pl.state.VX = (pl.state.X - (float64(tx)*TileSize + TileSize/2)) * 6.0
+				if pl.state.VX > 260 {
+					pl.state.VX = 260
+				}
+				if pl.state.VX < -260 {
+					pl.state.VX = -260
+				}
+				eff := protocol.PlayerEffect{EntityID: id, Effect: 1, Value: hazardDamage}.Encode()
+				for _, s := range r.sessions {
+					s.Send(eff)
+				}
+				r.log.Debug("hazard hit", "user", pl.name, "tile", tx, " ", ty, "damage", hazardDamage)
+				return
+			}
+		}
+	}
+}
+
+// unstuck is the fly-hack / placement-glitch safety net: if a player body
+// ever ends up embedded in solid blocks, the server ejects it upwards to
+// the nearest free spot (or respawns it at the door).
+func (r *Room) unstuck(id uint32, pl *playerEnt) {
+	const hw, hh = PlayerW/2, PlayerH/2
+	if !rectSolid(r.world, pl.state.X, pl.state.Y, hw, hh) {
+		return
+	}
+	r.log.Warn("unstuck: player embedded in solid blocks", "entity", id, "user", pl.name)
+	for i := 0; i < 12; i++ {
+		pl.state.Y -= TileSize
+		if !rectSolid(r.world, pl.state.X, pl.state.Y, hw, hh) {
+			pl.state.VY = 0
+			return
+		}
+	}
+	pl.state.X, pl.state.Y = r.world.DoorSpawn()
+	pl.state.VX, pl.state.VY = 0, 0
+}
+
+// simulateDrops advances floating items: gravity, tile collision, the
+// magnet pull toward nearby players and pickup. Runs fully inside the
+// actor — the server alone decides WHO picked the item (anti-dupe).
+func (r *Room) simulateDrops() {
+	if len(r.drops) == 0 {
+		return
+	}
+	const half = DropSize / 2
+	dt := r.simDT
+	now := time.Now()
+
+	// despawn expired drops (and enforce the world drop cap)
+	for id, d := range r.drops {
+		if now.Sub(d.spawnedAt) > DropDespawn {
+			r.broadcastDropRemove(id)
+			delete(r.drops, id)
+		}
+	}
+	if len(r.drops) > MaxDropsInWorld {
+		type aged struct {
+			id uint32
+			at time.Time
+		}
+		list := make([]aged, 0, len(r.drops))
+		for id, d := range r.drops {
+			list = append(list, aged{id, d.spawnedAt})
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].at.Before(list[j].at) })
+		extra := len(r.drops) - MaxDropsInWorld
+		for i := 0; i < extra; i++ {
+			r.broadcastDropRemove(list[i].id)
+			delete(r.drops, list[i].id)
+		}
+	}
+
+	for id, d := range r.drops {
+		// --- magnet: the closest player within MagnetRadius pulls the item ---
+		var bestID uint32
+		var bestX, bestY, bestDist float64
+		found := false
+		for pid, pl := range r.players {
+			dx := pl.state.X - d.x
+			dy := pl.state.Y - d.y
+			dist := math.Sqrt(dx*dx + dy*dy)
+			if dist < MagnetRadius && (!found || dist < bestDist) {
+				found = true
+				bestID, bestX, bestY, bestDist = pid, pl.state.X, pl.state.Y, dist
+			}
+		}
+
+		if found {
+			// --- pickup: server decides the single winner ---
+			if bestDist < PickupRadius {
+				r.pickup(bestID, id, d)
+				continue
+			}
+			// magnet acceleration toward the player
+			inv := 1.0 / math.Max(bestDist, 1)
+			d.vx += (bestX - d.x) * inv * 1600 * dt
+			d.vy += (bestY - d.y) * inv * 1600 * dt
+			limit := 300.0
+			spd := math.Sqrt(d.vx*d.vx + d.vy*d.vy)
+			if spd > limit {
+				d.vx = d.vx / spd * limit
+				d.vy = d.vy / spd * limit
+			}
+		} else {
+			// --- gravity ---
+			d.vy += DropGravity * dt
+			if d.vy > DropMaxFall {
+				d.vy = DropMaxFall
+			}
+		}
+
+		// --- integrate X with tile collision ---
+		dx := d.vx * dt
+		d.x += dx
+		if dropBlocked(r.world, d.x, d.y, half) {
+			if dx > 0 {
+				d.x = math.Floor((d.x+half)/TileSize)*TileSize - half - 0.01
+			} else if dx < 0 {
+				d.x = (math.Floor((d.x-half)/TileSize)+1)*TileSize + half + 0.01
+			}
+			if dropBlocked(r.world, d.x, d.y, half) {
+				d.x -= dx
+			}
+			d.vx = 0
+		}
+
+		// --- integrate Y with tile collision ---
+		dy := d.vy * dt
+		d.y += dy
+		if dropBlocked(r.world, d.x, d.y, half) {
+			if dy > 0 {
+				d.y = math.Floor((d.y+half)/TileSize)*TileSize - half - 0.01
+			} else if dy < 0 {
+				d.y = (math.Floor((d.y-half)/TileSize)+1)*TileSize + half + 0.01
+			}
+			if dropBlocked(r.world, d.x, d.y, half) {
+				d.y -= dy
+			}
+			d.vy = 0
+			// ground friction
+			if d.vx > 0 {
+				d.vx = math.Max(0, d.vx-300*dt)
+			} else if d.vx < 0 {
+				d.vx = math.Min(0, d.vx+300*dt)
+			}
+		}
+	}
+	r.statDrops.Store(int32(len(r.drops)))
+}
+
+// dropBlocked reports whether the small drop AABB overlaps a solid tile.
+func dropBlocked(w CollisionWorld, x, y, half float64) bool {
+	tx0 := int((x - half) / TileSize)
+	tx1 := int((x + half) / TileSize)
+	ty0 := int((y - half) / TileSize)
+	ty1 := int((y + half) / TileSize)
+	for ty := ty0; ty <= ty1; ty++ {
+		for tx := tx0; tx <= tx1; tx++ {
+			if w.SolidAt(tx, ty) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pickup awards a floating item to exactly one player and tells everyone
+// else the item is gone (dupe prevention: the loser sees DropRemove).
+func (r *Room) pickup(playerID, dropID uint32, d *dropEnt) {
+	pl := r.players[playerID]
+	if pl == nil {
+		return
+	}
+	if pl.inv == nil {
+		pl.inv = map[byte]uint16{}
+	}
+	pl.inv[d.item] += d.count
+	pl.invDirty = true
+
+	r.broadcastDropRemove(dropID)
+	delete(r.drops, dropID)
+	r.mgr.dropsPicked.Add(1)
+	sess := r.sessions[playerID]
+	if sess != nil {
+		r.sendInventory(sess, pl)
+	}
+	r.log.Debug("item picked up", "user", pl.name, "item", BlockName(d.item),
+		"count", d.count, "drop", dropID)
+}
+
+func (r *Room) broadcastDropRemove(dropID uint32) {
+	pkt := protocol.DropRemove{DropID: dropID}.Encode()
+	for _, s := range r.sessions {
+		s.Send(pkt)
+	}
+}
+
+// ---------------------------------------------------------------- punch/place
+
+// tileKey packs (layer, x, y) into a map key.
+func tileKey(layer byte, x, y int) int {
+	return int(layer)<<28 | y<<10 | x
+}
+
+// inReach applies the TDD rule: only tiles inside a 5×5 square around the
+// player's tile may be punched/placed (Chebyshev distance ≤ 2).
+func inReach(playerX, playerY float64, tx, ty int) bool {
+	ptx := int(playerX / TileSize)
+	pty := int(playerY / TileSize)
+	dx := ptx - tx
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := pty - ty
+	if dy < 0 {
+		dy = -dy
+	}
+	return dx <= 2 && dy <= 2
+}
+
+// punch validates a block punch: cooldown, reach (5×5), layer, block
+// durability. Everything is computed from server-owned positions.
+func (r *Room) punch(sess SessionRef, p protocol.Punch) {
+	pl := r.players[sess.ID()]
+	if pl == nil {
+		return
+	}
+	now := time.Now()
+	if now.Sub(pl.lastPunch) < PunchCooldownNs {
+		return
+	}
+	tx, ty := int(p.TileX), int(p.TileY)
+	if !r.world.InBounds(tx, ty) {
+		return
+	}
+	layer := p.Layer
+	if layer >= LayerCount {
+		return
+	}
+	block := r.world.LayerTile(layer, tx, ty)
+	def, known := Blocks[block]
+
+	// reach + breakability: any violation → reject with the current tile
+	// so the client's prediction rolls back (the block "reappears")
+	if !inReach(pl.state.X, pl.state.Y, tx, ty) || !known || def.Hits <= 0 {
+		pl.lastPunch = now
+		r.mgr.punchesRejected.Add(1)
+		sess.Send(protocol.BlockUpdate{TileX: p.TileX, TileY: p.TileY, Layer: layer, BlockID: block}.Encode())
+		return
+	}
+
+	pl.lastPunch = now
+	key := tileKey(layer, tx, ty)
+	entry := r.damage[key]
+	if now.Sub(entry.lastHit) > DamageReset {
+		entry = dmgEntry{}
+	}
+	entry.hits++
+	entry.lastHit = now
+
+	if entry.hits >= def.Hits {
+		// --- break ---
+		delete(r.damage, key)
+		r.world.SetLayerTile(layer, tx, ty, BlockAir)
+		r.dirty = true
+		r.statDirty.Store(true)
+		r.statRev.Store(r.world.Revision)
+		bu := protocol.BlockUpdate{TileX: p.TileX, TileY: p.TileY, Layer: layer, BlockID: BlockAir}.Encode()
+		for _, s := range r.sessions {
+			s.Send(bu)
+		}
+
+		// --- spawn the floating item ---
+		if def.DropSelf {
+			r.spawnDrop(block /* item id == block id */, 1,
+				float64(tx)*TileSize+TileSize/2, float64(ty)*TileSize+TileSize/2-2)
+		}
+		r.log.Debug("block broken", "by", pl.name, "tx", tx, "ty", ty, "layer", layer)
+	} else {
+		// --- partial damage: broadcast crack state ---
+		r.damage[key] = entry
+		dmg := byte(entry.hits * 100 / def.Hits)
+		td := protocol.TileDamage{TileX: p.TileX, TileY: p.TileY, Layer: layer, Damage: dmg}.Encode()
+		for _, s := range r.sessions {
+			s.Send(td)
+		}
+	}
+}
+
+// spawnDrop creates a floating item and broadcasts it.
+func (r *Room) spawnDrop(item byte, count uint16, x, y float64) {
+	d := &dropEnt{
+		id:        r.nextDropID,
+		item:      item,
+		count:     count,
+		x:         x,
+		y:         y,
+		vx:        float64((int(r.nextDropID) % 5) - 2) * 20,
+		vy:        -120,
+		spawnedAt: time.Now(),
+	}
+	r.nextDropID++
+	r.drops[d.id] = d
+	r.mgr.dropsSpawned.Add(1)
+	pkt := protocol.DropSpawn{DropID: d.id, ItemID: d.item, Count: byte(d.count),
+		X: int16(math.Round(d.x)), Y: int16(math.Round(d.y))}.Encode()
+	for _, s := range r.sessions {
+		s.Send(pkt)
+	}
+	r.statDrops.Store(int32(len(r.drops)))
+}
+
+// place validates a placement: inventory ownership, reach (5×5), empty
+// target tile, and that no player body stands inside the target cell.
+func (r *Room) place(sess SessionRef, p protocol.Place) {
+	pl := r.players[sess.ID()]
+	if pl == nil {
+		return
+	}
+	now := time.Now()
+	if now.Sub(pl.lastPlace) < PunchCooldownNs {
+		return
+	}
+	tx, ty := int(p.TileX), int(p.TileY)
+	layer := p.Layer
+
+	reject := func() {
+		pl.lastPlace = now
+		r.mgr.placesRejected.Add(1)
+		sess.Send(protocol.BlockUpdate{TileX: p.TileX, TileY: p.TileY, Layer: layer,
+			BlockID: r.world.LayerTile(layer, tx, ty)}.Encode())
+	}
+
+	if !r.world.InBounds(tx, ty) || layer >= LayerCount {
+		reject()
+		return
+	}
+	// the item must exist in this player's inventory (server-side truth)
+	if pl.inv[p.ItemID] <= 0 || !PlaceableOn(p.ItemID, layer) {
+		reject()
+		return
+	}
+	// reach: same 5×5 rule as punching
+	if !inReach(pl.state.X, pl.state.Y, tx, ty) {
+		reject()
+		return
+	}
+	// target tile must be free on that layer…
+	if r.world.LayerTile(layer, tx, ty) != BlockAir {
+		reject()
+		return
+	}
+	// …and for solid foreground blocks also free of the overlay layer and
+	// of every player body (no self-entombing, TDD §5)
+	if layer == LayerFG {
+		if r.world.LayerTile(LayerOverlay, tx, ty) != BlockAir {
+			reject()
+			return
+		}
+		if SolidBlock(p.ItemID) && r.playerOverlapsTile(tx, ty) {
+			reject()
+			return
+		}
+	}
+
+	pl.lastPlace = now
+	r.world.SetLayerTile(layer, tx, ty, p.ItemID)
+	pl.inv[p.ItemID]--
+	if pl.inv[p.ItemID] == 0 {
+		delete(pl.inv, p.ItemID)
+	}
+	pl.invDirty = true
+	r.dirty = true
+	r.statDirty.Store(true)
+	r.mgr.placesAccepted.Add(1)
+
+	bu := protocol.BlockUpdate{TileX: p.TileX, TileY: p.TileY, Layer: layer, BlockID: p.ItemID}.Encode()
+	for _, s := range r.sessions {
+		s.Send(bu)
+	}
+	r.sendInventory(sess, pl)
+	r.log.Debug("block placed", "by", pl.name, "item", BlockName(p.ItemID), "tx", tx, "ty", ty, "layer", layer)
+}
+
+// playerOverlapsTile reports whether any player body intersects the tile.
+func (r *Room) playerOverlapsTile(tx, ty int) bool {
+	x0 := float64(tx) * TileSize
+	y0 := float64(ty) * TileSize
+	x1 := x0 + TileSize
+	y1 := y0 + TileSize
+	for _, pl := range r.players {
+		const hw, hh = PlayerW/2, PlayerH/2
+		if pl.state.X+hw > x0 && pl.state.X-hw < x1 && pl.state.Y+hh > y0 && pl.state.Y-hh < y1 {
+			return true
+		}
+	}
+	return false
+}
+
+// dropItem throws items out of the inventory onto the ground.
+func (r *Room) dropItem(sess SessionRef, d protocol.DropItem) {
+	pl := r.players[sess.ID()]
+	if pl == nil {
+		return
+	}
+	if d.Count < 1 {
+		d.Count = 1
+	}
+	have := pl.inv[d.ItemID]
+	if have < uint16(d.Count) {
+		return
+	}
+	toss := uint16(d.Count)
+	if toss > 20 {
+		toss = 20
+	}
+	pl.inv[d.ItemID] -= toss
+	if pl.inv[d.ItemID] == 0 {
+		delete(pl.inv, d.ItemID)
+	}
+	pl.invDirty = true
+
+	facing := 1.0
+	if !pl.state.FacingRight {
+		facing = -1.0
+	}
+	r.spawnDrop(d.ItemID, toss, pl.state.X+facing*14, pl.state.Y-6)
+	r.sendInventory(sess, pl)
+}
+
+// ---------------------------------------------------------------- snapshots
+
 // sendSnapshots broadcasts the authoritative state to every session.
+// Entities include both players and floating items (drop flag in state).
 func (r *Room) sendSnapshots() {
 	if len(r.sessions) == 0 {
 		return
 	}
 	// build the entity list once per tick
-	ents := make([]protocol.Entity, 0, len(r.players))
+	ents := make([]protocol.Entity, 0, len(r.players)+len(r.drops))
 	for id, pl := range r.players {
 		st := byte(0)
 		if pl.state.FacingRight {
@@ -517,6 +1080,15 @@ func (r *Room) sendSnapshots() {
 			X:     int16(math.Round(pl.state.X)),
 			Y:     int16(math.Round(pl.state.Y)),
 			State: st,
+		})
+	}
+	for id, d := range r.drops {
+		ents = append(ents, protocol.Entity{
+			ID:    id,
+			X:     int16(math.Round(d.x)),
+			Y:     int16(math.Round(d.y)),
+			State: protocol.StateDrop,
+			Extra: d.item,
 		})
 	}
 
@@ -538,8 +1110,8 @@ func (r *Room) sendSnapshots() {
 		// interest management: only nearby entities, nearest 60 max
 		for i := range ents {
 			e := &ents[i]
-			if e.ID == id {
-				continue
+			if e.ID == id && e.State&protocol.StateDrop == 0 {
+				continue // skip self (but drops with own id-range still pass)
 			}
 			dx := float64(e.X) - pl.state.X
 			dy := float64(e.Y) - pl.state.Y
@@ -561,77 +1133,93 @@ func (r *Room) sendSnapshots() {
 	}
 }
 
-// punch validates a block punch: cooldown, reach, breakability, damage.
-// Everything is computed from the server-owned player position — a hacked
-// client cannot punch blocks it is not standing next to.
-func (r *Room) punch(sess SessionRef, p protocol.Punch) {
-	pl := r.players[sess.ID()]
-	if pl == nil {
+// ---------------------------------------------------------------- inventory
+
+// sendInventory pushes the player's full inventory state to the client.
+func (r *Room) sendInventory(sess SessionRef, pl *playerEnt) {
+	inv := protocol.Inventory{}
+	ids := make([]byte, 0, len(pl.inv))
+	for id := range pl.inv {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		inv.Slots = append(inv.Slots, protocol.InventorySlot{ItemID: id, Count: pl.inv[id]})
+	}
+	sess.Send(inv.Encode())
+}
+
+// maybeSaveInventories flushes dirty inventories every few seconds.
+func (r *Room) maybeSaveInventories() {
+	if time.Since(r.lastInvSave) < invSaveInterval {
 		return
 	}
-	now := time.Now()
-	if now.Sub(pl.lastPunch) < PunchCooldownNs {
-		return
-	}
-	tx, ty := int(p.TileX), int(p.TileY)
-	if !r.world.InBounds(tx, ty) {
-		return
-	}
-	block := r.world.Tile(tx, ty)
-
-	// reach check: player center to tile center
-	px, py := pl.state.X, pl.state.Y
-	cx := float64(tx)*TileSize + TileSize/2
-	cy := float64(ty)*TileSize + TileSize/2
-	reach := 4.5 * TileSize
-	dist := math.Sqrt((px-cx)*(px-cx) + (py-cy)*(py-cy))
-
-	if dist > reach || !Breakable(block) {
-		// rejected: tell the puncher the tile is unchanged so its
-		// prediction rolls back (the block "reappears")
-		pl.lastPunch = now
-		sess.Send(protocol.BlockUpdate{TileX: p.TileX, TileY: p.TileY, BlockID: block}.Encode())
-		return
-	}
-
-	pl.lastPunch = now
-	key := ty*r.world.W + tx
-	entry := r.damage[key]
-	if now.Sub(entry.last) > DamageDecay {
-		entry = dmgEntry{}
-	}
-	entry.hits++
-	entry.last = now
-
-	if entry.hits >= PunchesToBreak {
-		delete(r.damage, key)
-		r.world.SetTile(tx, ty, BlockAir)
-		r.dirty = true
-		r.statDirty.Store(true)
-		r.statRev.Store(r.world.Revision)
-		// broadcast the confirmed break to everyone in the world
-		bu := protocol.BlockUpdate{TileX: p.TileX, TileY: p.TileY, BlockID: BlockAir}.Encode()
-		for _, s := range r.sessions {
-			s.Send(bu)
+	r.lastInvSave = time.Now()
+	for id, pl := range r.players {
+		if pl.invDirty {
+			r.saveInventory(pl, id)
 		}
-		r.log.Debug("block broken", "by", pl.name, "tile", key)
-	} else {
-		r.damage[key] = entry
 	}
 }
 
-// decayDamage forgets stale block damage so half-punched blocks regenerate.
+func (r *Room) saveAllInventories() {
+	for id, pl := range r.players {
+		if pl.invDirty {
+			r.saveInventory(pl, id)
+		}
+	}
+}
+
+func (r *Room) saveInventory(pl *playerEnt, sessionID uint32) {
+	if !pl.invDirty || r.mgr.inv == nil {
+		return
+	}
+	sess := r.sessions[sessionID]
+	if sess == nil {
+		return
+	}
+	inv := pl.inv
+	uid := sess.UserID()
+	mgr := r.mgr
+	log := r.log
+	mgr.wg.Add(1)
+	go func() {
+		defer mgr.wg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := mgr.inv.SaveInventory(ctx, uid, inv); err != nil {
+			log.Warn("inventory save failed", "err", err, "uid", uid)
+			return
+		}
+	}()
+	pl.invDirty = false
+}
+
+// ---------------------------------------------------------------- damage
+
+// decayDamage forgets stale block damage so half-punched blocks regenerate
+// (TDD: 5 saniyə sonra 100% bərpa) and broadcasts the reset to everyone.
 func (r *Room) decayDamage() {
 	if len(r.damage) == 0 {
 		return
 	}
 	now := time.Now()
 	for k, e := range r.damage {
-		if now.Sub(e.last) > DamageDecay {
+		if now.Sub(e.lastHit) > DamageReset {
+			layer := byte(k >> 28)
+			rest := k & 0x0FFFFFFF
+			tx := rest & 0x3FF
+			ty := rest >> 10
+			td := protocol.TileDamage{TileX: uint16(tx), TileY: uint16(ty), Layer: layer, Damage: 0}.Encode()
+			for _, s := range r.sessions {
+				s.Send(td)
+			}
 			delete(r.damage, k)
 		}
 	}
 }
+
+// ---------------------------------------------------------------- save/unload
 
 // maybeSave persists the world asynchronously when it is dirty and the save
 // interval elapsed (or force=true for shutdown/unload).
@@ -648,7 +1236,11 @@ func (r *Room) maybeSave(force bool) {
 
 	// private snapshot of the grid — the actor keeps simulating while the
 	// save runs in the background (async save, game never blocks)
-	tiles := tilesCopy(r.world)
+	tiles := make([][]byte, LayerCount)
+	for l := 0; l < LayerCount; l++ {
+		tiles[l] = make([]byte, len(r.world.Layers[l]))
+		copy(tiles[l], r.world.Layers[l])
+	}
 	rev := r.world.Revision + 1
 	r.world.Revision = rev
 	r.statRev.Store(rev)
@@ -660,13 +1252,13 @@ func (r *Room) maybeSave(force bool) {
 	go func() {
 		defer r.mgr.wg.Done()
 		start := time.Now()
-		world := &World{Name: name, W: wW, H: wH, Tiles: tiles}
+		world := &World{Name: name, W: wW, H: wH, Layers: tiles}
 		blob, err := world.EncodeBlob()
 		if err != nil {
 			log.Error("world save encode failed", "err", err)
 			return
 		}
-		raw := 4 + len(tiles)
+		raw := 5 + LayerCount*len(tiles[LayerFG])
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		err = r.mgr.store.SaveWorld(ctx, store.WorldRecord{Name: name, Data: blob, Revision: rev, UpdatedAt: time.Now()})
@@ -688,11 +1280,6 @@ func (r *Room) maybeSave(force bool) {
 	}()
 }
 
-func tilesCopy(w *World) []byte {
-	out := make([]byte, len(w.Tiles))
-	copy(out, w.Tiles)
-	return out
-}
 // forceSave persists the world now (used by the admin flush endpoint).
 func (r *Room) forceSave() {
 	r.lastSaveAt = time.Time{}
@@ -721,18 +1308,13 @@ func (r *Room) info() RoomInfo {
 	return RoomInfo{
 		Name:      r.name,
 		Players:   int(r.statPlayers.Load()),
+		Drops:     int(r.statDrops.Load()),
 		Revision:  r.statRev.Load(),
 		Dirty:     r.statDirty.Load(),
 		Tick:      r.statTick.Load(),
 		LastSave:  formatUnix(r.statLastSave.Load()),
 		WorldSize: itoa(r.world.W) + "x" + itoa(r.world.H),
 	}
-}
-
-func encodeTiles(name string, tiles []byte, w, h int) (blob []byte, raw int, err error) {
-	world := &World{Name: name, W: w, H: h, Tiles: tiles}
-	blob, err = world.EncodeBlob()
-	return blob, 4 + len(tiles), err
 }
 
 func formatUnix(u int64) string {

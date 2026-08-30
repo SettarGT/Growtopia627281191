@@ -50,6 +50,9 @@ func (s *Session) ID() uint32 { return s.id }
 // Username implements game.SessionRef.
 func (s *Session) Username() string { return s.username }
 
+// UserID implements game.SessionRef.
+func (s *Session) UserID() int64 { return s.userID }
+
 // Token implements game.SessionRef.
 func (s *Session) Token() string { return s.token }
 
