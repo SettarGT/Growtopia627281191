@@ -29,6 +29,18 @@ const (
 	C2SLogout   byte = 0x05 // graceful disconnect
 	C2SPlace    byte = 0x06 // place a block from the inventory (grid coords)
 	C2SDropItem byte = 0x07 // throw an item out of the inventory
+	// --- Part 4 (TDD §4-§7, protokol v4) ---
+	C2SChat        byte = 0x08 // chat mesajı və ya /komanda
+	C2STradeReq    byte = 0x09 // ticarət sorğusu (invite / qəbul)
+	C2STradeOffer  byte = 0x0A // təklifə item əlavə et / çıxar
+	C2STradeAccept byte = 0x0B // mərhələni təsdiqlə (offer / son "DO YOU AGREE?")
+	C2STradeCancel byte = 0x0C // ticarəti ləğv et
+	C2SLockManage  byte = 0x0D // kilid access list-i idarə et
+	C2SDoorSet     byte = 0x0E // qapı atributlarını təyin et (sahibi)
+	C2SDoorEnter   byte = 0x0F // qapıdan keç (şifrə ilə)
+	C2SSwitchWorld byte = 0x10 // başqa dünyaya keç
+	C2SStoreBuy    byte = 0x11 // mağazadan gems ilə satın al
+	C2SCompress    byte = 0x12 // WL↔DL↔BGL compress / decompress
 )
 
 // Server -> Client
@@ -47,6 +59,14 @@ const (
 	S2CPlayerEffect byte = 0x8C // hazard hit / knockback feedback
 	S2CPlantUpdate  byte = 0x8D // plant planted / spliced / removed
 	S2CNotify       byte = 0x8E // client notification (toast message codes)
+	// --- Part 4 (protokol v4) ---
+	S2CChat        byte = 0x8F // chat mesajı (lokal / broadcast / sistem)
+	S2CTradeInvite byte = 0x90 // sənə ticarət təklif olundu
+	S2CTradeState  byte = 0x91 // ticarət pəncərəsinin tam vəziyyəti
+	S2CTradeEnd    byte = 0x92 // ticarət bitdi (tamamlandı / ləğv / tərəf çıxdı)
+	S2CLockInfo    byte = 0x93 // kilid məlumatı (sahib + access list)
+	S2CTileDeny    byte = 0x94 // icazəsiz əməliyyat — qırmızı "punch effect" işarəsi
+	S2CDoorInfo    byte = 0x95 // qapı atributları (sahib redaktə üçün / şifrə sorğusu)
 )
 
 // ---------------------------------------------------------------------------
@@ -62,7 +82,7 @@ const (
 )
 
 const (
-	ProtocolVersion uint16 = 3
+	ProtocolVersion uint16 = 4
 
 	MinUsernameLen = 3
 	MaxUsernameLen = 16
@@ -76,6 +96,13 @@ const (
 
 	// MaxEntitiesPerSnapshot caps the interest-management (AOI) entity list.
 	MaxEntitiesPerSnapshot = 60
+
+	// Part 4 hədləri
+	MaxChatLen     = 120 // bir chat mesajının maksimum uzunluğu
+	MaxAccessNames = 20  // bir kiliddə maksimum access istifadəçisi
+	MaxTradeItems  = 10  // bir tərəfin təklifində maksimum fərqli item növü
+	MaxDoorIDLen   = 16
+	MaxDoorPassLen = 16
 )
 
 // Input mask bits (C2SInput).
@@ -129,6 +156,48 @@ const (
 	NotifyPlanted        byte = 5 // toxum əkildi
 	NotifySpliced        byte = 6 // calaq ugurludur
 	NotifyHarvested      byte = 7 // ağac yığıldı
+	// --- Part 4 ---
+	NotifyLocked       byte = 8  // bu ərazi kilidlidir — icazən yoxdur
+	NotifyTradeNoRoom  byte = 9  // tərəfdaşın inventarı doludur
+	NotifyBadChat      byte = 10 // chat mesajı rədd edildi (spam / boş)
+	NotifyNotEnoughGems byte = 11 // kifayət qədər gems yoxdur
+	NotifyNotEnoughItems byte = 12 // kifayət qədər item yoxdur
+	NotifyDoorWrongPass byte = 13 // qapı şifrəsi yanlışdır
+	NotifyWorldFull    byte = 14 // hədəf dünya doludur / mövcud deyil
+)
+
+// Part 4: kilid access idarəsi (C2SLockManage.Action).
+const (
+	LockAddAccess    byte = 1 // access ver
+	LockRemoveAccess byte = 2 // access ləğv et
+)
+
+// Part 4: ticarət təklifi əməliyyatı (C2STradeOffer.Action).
+const (
+	TradeOfferAdd    byte = 0 // təklifə item əlavə et
+	TradeOfferRemove byte = 1 // təklifdən item çıxar
+	TradeOfferClear  byte = 2 // bütün təklifi təmizlə
+)
+
+// Part 4: ticarət təsdiq mərhələləri (C2STradeAccept.Phase / S2CTradeState.Phase).
+const (
+	TradePhaseOffer byte = 0 // Offer mərhələsi — itemlər dəyişə bilər
+	TradePhaseLock  byte = 1 // Lock mərhələsi — itemlər DONMUŞ + "DO YOU AGREE?"
+)
+
+// Part 4: ticarət nəticəsi (S2CTradeEnd.Result).
+const (
+	TradeDone        byte = 0 // uğurla tamamlandı
+	TradeCancelled   byte = 1 // tərəflərdən biri ləğv etdi
+	TradePartnerLeft byte = 2 // tərəfdaş bağlandı → rollback
+	TradeError       byte = 3 // validasiya xətası → rollback
+)
+
+// Part 4: chat mesaj növü (S2CChat.Kind).
+const (
+	ChatLocal    byte = 0 // eyni dünya, radius daxilində
+	ChatBroadcast byte = 1 // /bc — bütün serverə
+	ChatSystem   byte = 2 // sistem cavabı (/ping, /find, xətalar)
 )
 
 // ErrMalformed is returned when a packet cannot be decoded.
@@ -1036,4 +1105,726 @@ func FailMsg(code byte) string {
 		return "paket limiti aşdı (rate limit)"
 	}
 	return "naməlum xəta"
+}
+
+// ---------------------------------------------------------------------------
+// Part 4 paketləri (protokol v4) — kilidlər, trade, chat, qapılar, mağaza
+// ---------------------------------------------------------------------------
+
+// Chat — C2S: chat mesajı və ya /komanda (TDD Part 4 §5).
+type Chat struct {
+	SessionID uint32
+	Text      string
+}
+
+// Encode serializes the chat packet.
+func (p Chat) Encode() []byte {
+	return NewWriter(C2SChat).U32(p.SessionID).Str(p.Text).Packet()
+}
+
+// DecodeChat parses a C2SChat payload.
+func DecodeChat(b []byte) (*Chat, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2SChat {
+		return nil, fmt.Errorf("%w: expected C2SChat, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &Chat{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.Text, err = r.Str(MaxChatLen); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// ChatMsg — S2C: çat mesajı (lokal / broadcast / sistem).
+type ChatMsg struct {
+	EntityID uint32
+	Name     string
+	Text     string
+	Kind     byte // ChatLocal / ChatBroadcast / ChatSystem
+}
+
+// Encode serializes the S2C chat packet.
+func (p ChatMsg) Encode() []byte {
+	return NewWriter(S2CChat).U32(p.EntityID).Str(p.Name).Str(p.Text).U8(p.Kind).Packet()
+}
+
+// DecodeChatMsg parses an S2CChat payload.
+func DecodeChatMsg(b []byte) (*ChatMsg, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CChat {
+		return nil, fmt.Errorf("%w: expected S2CChat, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &ChatMsg{}
+	if p.EntityID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.Name, err = r.Str(MaxUsernameLen); err != nil {
+		return nil, err
+	}
+	if p.Text, err = r.Str(MaxChatLen); err != nil {
+		return nil, err
+	}
+	if p.Kind, err = r.U8(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// TradeReq — C2S: ticarət təklifi göndər (TDD Part 4 §4).
+// Qarşı tərəf onsuz da səni dəvət edibsə → bu paket dəvəti QƏBUL edir.
+type TradeReq struct {
+	SessionID uint32
+	Target    uint32 // hədəf entity id
+}
+
+// Encode serializes the trade request packet.
+func (p TradeReq) Encode() []byte {
+	return NewWriter(C2STradeReq).U32(p.SessionID).U32(p.Target).Packet()
+}
+
+// DecodeTradeReq parses a C2STradeReq payload.
+func DecodeTradeReq(b []byte) (*TradeReq, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2STradeReq {
+		return nil, fmt.Errorf("%w: expected C2STradeReq, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &TradeReq{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.Target, err = r.U32(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// TradeOffer — C2S: təklifi dəyiş (yalnız Offer mərhələsində).
+type TradeOffer struct {
+	SessionID uint32
+	Action    byte // TradeOfferAdd / TradeOfferRemove / TradeOfferClear
+	ItemID    uint16
+	Count     uint16
+}
+
+// Encode serializes the trade offer packet.
+func (p TradeOffer) Encode() []byte {
+	return NewWriter(C2STradeOffer).U32(p.SessionID).U8(p.Action).U16(p.ItemID).U16(p.Count).Packet()
+}
+
+// DecodeTradeOffer parses a C2STradeOffer payload.
+func DecodeTradeOffer(b []byte) (*TradeOffer, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2STradeOffer {
+		return nil, fmt.Errorf("%w: expected C2STradeOffer, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &TradeOffer{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.Action, err = r.U8(); err != nil {
+		return nil, err
+	}
+	if p.ItemID, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.Count, err = r.U16(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// TradeAccept — C2S: mərhələni təsdiqlə.
+// Phase=TradePhaseOffer → Offer təsdiqi (hər ikisi təsdiqləsə Lock mərhələsinə keçir).
+// Phase=TradePhaseLock  → son "DO YOU AGREE?" təsdiqi (hər ikisində ATOMİK icra).
+type TradeAccept struct {
+	SessionID uint32
+	Phase     byte
+}
+
+// Encode serializes the trade accept packet.
+func (p TradeAccept) Encode() []byte {
+	return NewWriter(C2STradeAccept).U32(p.SessionID).U8(p.Phase).Packet()
+}
+
+// DecodeTradeAccept parses a C2STradeAccept payload.
+func DecodeTradeAccept(b []byte) (*TradeAccept, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2STradeAccept {
+		return nil, fmt.Errorf("%w: expected C2STradeAccept, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &TradeAccept{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.Phase, err = r.U8(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// TradeCancel — C2S: ticarəti ləğv et.
+type TradeCancel struct {
+	SessionID uint32
+}
+
+// Encode serializes the trade cancel packet.
+func (p TradeCancel) Encode() []byte {
+	return NewWriter(C2STradeCancel).U32(p.SessionID).Packet()
+}
+
+// DecodeTradeCancel parses a C2STradeCancel payload.
+func DecodeTradeCancel(b []byte) (*TradeCancel, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2STradeCancel {
+		return nil, fmt.Errorf("%w: expected C2STradeCancel, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &TradeCancel{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// TradeInvite — S2C: sənə ticarət təklifi gəldi (adı göstər, düymələr: Qəbul/Ləğv).
+type TradeInvite struct {
+	FromEntity uint32
+	FromName   string
+}
+
+// Encode serializes the trade invite packet.
+func (p TradeInvite) Encode() []byte {
+	return NewWriter(S2CTradeInvite).U32(p.FromEntity).Str(p.FromName).Packet()
+}
+
+// DecodeTradeInvite parses an S2CTradeInvite payload.
+func DecodeTradeInvite(b []byte) (*TradeInvite, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CTradeInvite {
+		return nil, fmt.Errorf("%w: expected S2CTradeInvite, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &TradeInvite{}
+	if p.FromEntity, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.FromName, err = r.Str(MaxUsernameLen); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// TradeItem — bir tərəfin təklifindəki bir item növü.
+type TradeItem struct {
+	ItemID uint16
+	Count  uint16
+}
+
+// TradeState — S2C: ticarət pəncərəsinin tam vəziyyəti (hər dəyişiklikdə göndərilir).
+type TradeState struct {
+	Phase       byte // TradePhaseOffer / TradePhaseLock
+	PartnerName string
+	YouAccepted byte
+	TheyAccepted byte
+	YouItems    []TradeItem
+	TheyItems   []TradeItem
+}
+
+// Encode serializes the trade state packet.
+func (p TradeState) Encode() []byte {
+	w := NewWriter(S2CTradeState).U8(p.Phase).Str(p.PartnerName).
+		U8(p.YouAccepted).U8(p.TheyAccepted)
+	n := len(p.YouItems)
+	if n > MaxTradeItems {
+		n = MaxTradeItems
+	}
+	w.U8(byte(n))
+	for i := 0; i < n; i++ {
+		w.U16(p.YouItems[i].ItemID).U16(p.YouItems[i].Count)
+	}
+	m := len(p.TheyItems)
+	if m > MaxTradeItems {
+		m = MaxTradeItems
+	}
+	w.U8(byte(m))
+	for i := 0; i < m; i++ {
+		w.U16(p.TheyItems[i].ItemID).U16(p.TheyItems[i].Count)
+	}
+	return w.Packet()
+}
+
+// DecodeTradeState parses an S2CTradeState payload.
+func DecodeTradeState(b []byte) (*TradeState, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CTradeState {
+		return nil, fmt.Errorf("%w: expected S2CTradeState, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &TradeState{}
+	if p.Phase, err = r.U8(); err != nil {
+		return nil, err
+	}
+	if p.PartnerName, err = r.Str(MaxUsernameLen); err != nil {
+		return nil, err
+	}
+	if p.YouAccepted, err = r.U8(); err != nil {
+		return nil, err
+	}
+	if p.TheyAccepted, err = r.U8(); err != nil {
+		return nil, err
+	}
+	n, err := r.U8()
+	if err != nil {
+		return nil, err
+	}
+	if n > MaxTradeItems {
+		return nil, fmt.Errorf("%w: trade item sayı %d > %d", ErrMalformed, n, MaxTradeItems)
+	}
+	p.YouItems = make([]TradeItem, n)
+	for i := 0; i < int(n); i++ {
+		if p.YouItems[i].ItemID, err = r.U16(); err != nil {
+			return nil, err
+		}
+		if p.YouItems[i].Count, err = r.U16(); err != nil {
+			return nil, err
+		}
+	}
+	m, err := r.U8()
+	if err != nil {
+		return nil, err
+	}
+	if m > MaxTradeItems {
+		return nil, fmt.Errorf("%w: trade item sayı %d > %d", ErrMalformed, m, MaxTradeItems)
+	}
+	p.TheyItems = make([]TradeItem, m)
+	for i := 0; i < int(m); i++ {
+		if p.TheyItems[i].ItemID, err = r.U16(); err != nil {
+			return nil, err
+		}
+		if p.TheyItems[i].Count, err = r.U16(); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+// TradeEnd — S2C: ticarət bitdi.
+type TradeEnd struct {
+	Result byte // TradeDone / TradeCancelled / TradePartnerLeft / TradeError
+}
+
+// Encode serializes the trade end packet.
+func (p TradeEnd) Encode() []byte { return NewWriter(S2CTradeEnd).U8(p.Result).Packet() }
+
+// DecodeTradeEnd parses an S2CTradeEnd payload.
+func DecodeTradeEnd(b []byte) (*TradeEnd, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CTradeEnd {
+		return nil, fmt.Errorf("%w: expected S2CTradeEnd, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &TradeEnd{}
+	if p.Result, err = r.U8(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// LockManage — C2S: kilidin access listini idarə et (yalnız sahib).
+type LockManage struct {
+	SessionID uint32
+	TileX     uint16
+	TileY     uint16
+	Action    byte   // LockAddAccess / LockRemoveAccess
+	Username  string
+}
+
+// Encode serializes the lock manage packet.
+func (p LockManage) Encode() []byte {
+	return NewWriter(C2SLockManage).U32(p.SessionID).U16(p.TileX).U16(p.TileY).U8(p.Action).Str(p.Username).Packet()
+}
+
+// DecodeLockManage parses a C2SLockManage payload.
+func DecodeLockManage(b []byte) (*LockManage, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2SLockManage {
+		return nil, fmt.Errorf("%w: expected C2SLockManage, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &LockManage{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.TileX, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.TileY, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.Action, err = r.U8(); err != nil {
+		return nil, err
+	}
+	if p.Username, err = r.Str(MaxUsernameLen); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// LockInfo — S2C: kilid məlumatı (sahib + access siyahısı; qoyulanda hamıya broadcast).
+type LockInfo struct {
+	TileX     uint16
+	TileY     uint16
+	LockItem  uint16 // kilid item id (20 WL, 23 Small, 24 Big, 25 Huge)
+	OwnerName string
+	Access    []string
+}
+
+// Encode serializes the lock info packet.
+func (p LockInfo) Encode() []byte {
+	w := NewWriter(S2CLockInfo).U16(p.TileX).U16(p.TileY).U16(p.LockItem).Str(p.OwnerName)
+	n := len(p.Access)
+	if n > MaxAccessNames {
+		n = MaxAccessNames
+	}
+	w.U8(byte(n))
+	for i := 0; i < n; i++ {
+		w.Str(p.Access[i])
+	}
+	return w.Packet()
+}
+
+// DecodeLockInfo parses an S2CLockInfo payload.
+func DecodeLockInfo(b []byte) (*LockInfo, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CLockInfo {
+		return nil, fmt.Errorf("%w: expected S2CLockInfo, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &LockInfo{}
+	if p.TileX, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.TileY, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.LockItem, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.OwnerName, err = r.Str(MaxUsernameLen); err != nil {
+		return nil, err
+	}
+	n, err := r.U8()
+	if err != nil {
+		return nil, err
+	}
+	if n > MaxAccessNames {
+		return nil, fmt.Errorf("%w: access sayı %d > %d", ErrMalformed, n, MaxAccessNames)
+	}
+	p.Access = make([]string, n)
+	for i := 0; i < int(n); i++ {
+		if p.Access[i], err = r.Str(MaxUsernameLen); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+// TileDeny — S2C: icazəsiz punch/place rədd edildi → klient qırmızı "punch effect"
+// göstərib proqnozu geri alır (TDD Part 4 §1).
+type TileDeny struct {
+	TileX  uint16
+	TileY  uint16
+	Reason byte // 0 = locked
+}
+
+// Encode serializes the tile deny packet.
+func (p TileDeny) Encode() []byte {
+	return NewWriter(S2CTileDeny).U16(p.TileX).U16(p.TileY).U8(p.Reason).Packet()
+}
+
+// DecodeTileDeny parses an S2CTileDeny payload.
+func DecodeTileDeny(b []byte) (*TileDeny, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CTileDeny {
+		return nil, fmt.Errorf("%w: expected S2CTileDeny, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &TileDeny{}
+	if p.TileX, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.TileY, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.Reason, err = r.U8(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// DoorSet — C2S: qapı atributlarını təyin et (sahibi/redaktə haqqı olan).
+type DoorSet struct {
+	SessionID   uint32
+	TileX       uint16
+	TileY       uint16
+	TargetWorld string
+	DoorID      string
+	Password    string
+}
+
+// Encode serializes the door set packet.
+func (p DoorSet) Encode() []byte {
+	return NewWriter(C2SDoorSet).U32(p.SessionID).U16(p.TileX).U16(p.TileY).
+		Str(p.TargetWorld).Str(p.DoorID).Str(p.Password).Packet()
+}
+
+// DecodeDoorSet parses a C2SDoorSet payload.
+func DecodeDoorSet(b []byte) (*DoorSet, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2SDoorSet {
+		return nil, fmt.Errorf("%w: expected C2SDoorSet, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &DoorSet{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.TileX, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.TileY, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.TargetWorld, err = r.Str(MaxNameLen); err != nil {
+		return nil, err
+	}
+	if p.DoorID, err = r.Str(MaxDoorIDLen); err != nil {
+		return nil, err
+	}
+	if p.Password, err = r.Str(MaxDoorPassLen); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// DoorEnter — C2S: qapıdan keç (şifrəli qapılar üçün Password dolu göndərilir).
+type DoorEnter struct {
+	SessionID uint32
+	TileX     uint16
+	TileY     uint16
+	Password  string
+}
+
+// Encode serializes the door enter packet.
+func (p DoorEnter) Encode() []byte {
+	return NewWriter(C2SDoorEnter).U32(p.SessionID).U16(p.TileX).U16(p.TileY).Str(p.Password).Packet()
+}
+
+// DecodeDoorEnter parses a C2SDoorEnter payload.
+func DecodeDoorEnter(b []byte) (*DoorEnter, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2SDoorEnter {
+		return nil, fmt.Errorf("%w: expected C2SDoorEnter, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &DoorEnter{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.TileX, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.TileY, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.Password, err = r.Str(MaxDoorPassLen); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// DoorInfo — S2C: qapı atributları. Qapıya vuranda göndərilir:
+// owned=1 → klient redaktə paneli açır; hasPassword=1 və ya target boşdursa → keçid sorğusu.
+type DoorInfo struct {
+	TileX       uint16
+	TileY       uint16
+	TargetWorld string
+	DoorID      string
+	HasPassword byte
+	Owned       byte
+}
+
+// Encode serializes the door info packet.
+func (p DoorInfo) Encode() []byte {
+	return NewWriter(S2CDoorInfo).U16(p.TileX).U16(p.TileY).
+		Str(p.TargetWorld).Str(p.DoorID).U8(p.HasPassword).U8(p.Owned).Packet()
+}
+
+// DecodeDoorInfo parses an S2CDoorInfo payload.
+func DecodeDoorInfo(b []byte) (*DoorInfo, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != S2CDoorInfo {
+		return nil, fmt.Errorf("%w: expected S2CDoorInfo, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &DoorInfo{}
+	if p.TileX, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.TileY, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.TargetWorld, err = r.Str(MaxNameLen); err != nil {
+		return nil, err
+	}
+	if p.DoorID, err = r.Str(MaxDoorIDLen); err != nil {
+		return nil, err
+	}
+	if p.HasPassword, err = r.U8(); err != nil {
+		return nil, err
+	}
+	if p.Owned, err = r.U8(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// SwitchWorld — C2S: başqa dünyaya keçmək istəyirəm (TDD Part 4 §6).
+type SwitchWorld struct {
+	SessionID uint32
+	WorldName string
+}
+
+// Encode serializes the switch world packet.
+func (p SwitchWorld) Encode() []byte {
+	return NewWriter(C2SSwitchWorld).U32(p.SessionID).Str(p.WorldName).Packet()
+}
+
+// DecodeSwitchWorld parses a C2SSwitchWorld payload.
+func DecodeSwitchWorld(b []byte) (*SwitchWorld, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2SSwitchWorld {
+		return nil, fmt.Errorf("%w: expected C2SSwitchWorld, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &SwitchWorld{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.WorldName, err = r.Str(MaxNameLen); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// StoreBuy — C2S: mağazadan gems ilə satın al (TDD Part 4 §3).
+type StoreBuy struct {
+	SessionID uint32
+	ItemID    uint16
+	Count     uint16
+}
+
+// Encode serializes the store buy packet.
+func (p StoreBuy) Encode() []byte {
+	return NewWriter(C2SStoreBuy).U32(p.SessionID).U16(p.ItemID).U16(p.Count).Packet()
+}
+
+// DecodeStoreBuy parses a C2SStoreBuy payload.
+func DecodeStoreBuy(b []byte) (*StoreBuy, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2SStoreBuy {
+		return nil, fmt.Errorf("%w: expected C2SStoreBuy, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &StoreBuy{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.ItemID, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.Count, err = r.U16(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// Compress — C2S: valyuta compress/decompress (TDD Part 4 §3).
+type Compress struct {
+	SessionID uint32
+	ItemID    uint16 // pack: bu item; unpack: hədəf item (məs. 21 DL aç)
+	Action    byte   // 0 = pack (100 WL → 1 DL), 1 = unpack (1 DL → 100 WL)
+	Count     uint16 // neçə dəfə (pack: count × 100 WL → count DL)
+}
+
+// Encode serializes the compress packet.
+func (p Compress) Encode() []byte {
+	return NewWriter(C2SCompress).U32(p.SessionID).U16(p.ItemID).U8(p.Action).U16(p.Count).Packet()
+}
+
+// DecodeCompress parses a C2SCompress payload.
+func DecodeCompress(b []byte) (*Compress, error) {
+	r, err := NewReader(b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ID() != C2SCompress {
+		return nil, fmt.Errorf("%w: expected C2SCompress, got 0x%02x", ErrMalformed, r.ID())
+	}
+	p := &Compress{}
+	if p.SessionID, err = r.U32(); err != nil {
+		return nil, err
+	}
+	if p.ItemID, err = r.U16(); err != nil {
+		return nil, err
+	}
+	if p.Action, err = r.U8(); err != nil {
+		return nil, err
+	}
+	if p.Count, err = r.U16(); err != nil {
+		return nil, err
+	}
+	return p, nil
 }

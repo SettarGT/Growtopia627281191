@@ -10,9 +10,9 @@ import (
 
 func TestDefaultItemDB(t *testing.T) {
 	db := DefaultItemDB()
-	// starter kit: dirt 20, rock 10, lava 2, cavebg 10, dirt seed 5, cavebg seed 5
+	// starter kit (Part 4): dirt 500, rock 10, lava 2, cavebg 10, seeds, 2000 gems, 1 WL
 	kit := db.StarterKit()
-	want := map[uint16]uint16{1: 20, 3: 10, 5: 2, 7: 10, 101: 5, 107: 5}
+	want := map[uint16]uint16{1: 500, 3: 10, 5: 2, 7: 10, 101: 5, 107: 5, 10: 2000, 20: 1}
 	if len(kit) != len(want) {
 		t.Fatalf("starter kit ölçüsü %d olmalıdır: %v", len(want), kit)
 	}
@@ -20,6 +20,79 @@ func TestDefaultItemDB(t *testing.T) {
 		if kit[id] != n {
 			t.Fatalf("starter kit[%d] = %d, %d olmalıdır", id, kit[id], n)
 		}
+	}
+	// Part 4 §1: kilid itemləri
+	if !db.IsLock(ItemWorldLock) || !db.IsLock(ItemSmallLock) || !db.IsLock(ItemBigLock) || !db.IsLock(ItemHugeLock) {
+		t.Fatal("WL/Small/Big/Huge Lock kilid kimi tanınmalıdır")
+	}
+	if db.IsLock(ItemDiamLock) || db.IsLock(ItemGemLock) {
+		t.Fatal("DL/BGL yalnız valyutadır — qoyula bilən kilid DEYİL")
+	}
+	if r := db.LockRadiusOf(ItemSmallLock); r != 2 {
+		t.Fatalf("Small Lock radiusu 2 olmalıdır: %d", r)
+	}
+	if r := db.LockRadiusOf(ItemBigLock); r != 5 {
+		t.Fatalf("Big Lock radiusu 5 olmalıdır: %d", r)
+	}
+	if r := db.LockRadiusOf(ItemHugeLock); r != 10 {
+		t.Fatalf("Huge Lock radiusu 10 olmalıdır: %d", r)
+	}
+	if r := db.LockRadiusOf(ItemWorldLock); r != 0 {
+		t.Fatalf("World Lock radiusu 0 (bütün dünya) olmalıdır: %d", r)
+	}
+}
+
+// TestItemDBLockStorePacks — Part 4 §2/§3: store qiymətləri və compress zənciri.
+func TestItemDBLockStorePacks(t *testing.T) {
+	db := DefaultItemDB()
+	// store: 2000 gems → 1 WL
+	price, ok := db.StorePrice(ItemWorldLock)
+	if !ok || price != 2000 {
+		t.Fatalf("WL store qiyməti 2000 olmalıdır: %d ok=%v", price, ok)
+	}
+	if _, ok := db.StorePrice(1); ok {
+		t.Fatal("torpaq mağazada satılmır")
+	}
+	// compress zənciri: 100 WL → 1 DL, 100 DL → 1 BGL
+	into, cnt, ok := db.PackOf(ItemWorldLock)
+	if !ok || into != ItemDiamLock || cnt != 100 {
+		t.Fatalf("WL pack: 100→DL gözlənilir: into=%d cnt=%d ok=%v", into, cnt, ok)
+	}
+	into, cnt, ok = db.PackOf(ItemDiamLock)
+	if !ok || into != ItemGemLock || cnt != 100 {
+		t.Fatalf("DL pack: 100→BGL gözlənilir: into=%d cnt=%d ok=%v", into, cnt, ok)
+	}
+	if _, _, ok := db.PackOf(ItemGemLock); ok {
+		t.Fatal("BGL pack olunmur (zəncirin sonu)")
+	}
+	// unpack: BGL → 100 DL, DL → 100 WL
+	from, cnt, ok := db.UnpackOf(ItemDiamLock)
+	if !ok || from != ItemWorldLock || cnt != 100 {
+		t.Fatalf("DL unpack: WL×100 gözlənilir: from=%d cnt=%d ok=%v", from, cnt, ok)
+	}
+	from, cnt, ok = db.UnpackOf(ItemGemLock)
+	if !ok || from != ItemDiamLock || cnt != 100 {
+		t.Fatalf("BGL unpack: DL×100 gözlənilir: from=%d cnt=%d ok=%v", from, cnt, ok)
+	}
+	if db.BroadcastCost() <= 0 {
+		t.Fatal("/bc xərci müsbət olmalıdır")
+	}
+}
+
+// TestItemDBPackErrors — yanlış packs konfiqi rədd edilməlidir.
+func TestItemDBPackErrors(t *testing.T) {
+	base := defaultItems()
+	bad := append([]ItemDef{}, base...)
+	bad[0].PacksInto = 9999 // naməlum hədəf
+	bad[0].PacksCount = 100
+	if _, err := NewItemDB(bad, nil, nil, 16); err == nil {
+		t.Fatal("naməlum packs_into rədd edilməlidir")
+	}
+	bad2 := append([]ItemDef{}, base...)
+	bad2[0].PacksInto = 21
+	bad2[0].PacksCount = 0
+	if _, err := NewItemDB(bad2, nil, nil, 16); err == nil {
+		t.Fatal("packs_count=0 rədd edilməlidir")
 	}
 }
 

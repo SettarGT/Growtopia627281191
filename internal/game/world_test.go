@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"encoding/binary"
 	"testing"
+	"time"
 )
 
 // db — testlər üçün standart item bazası.
@@ -205,5 +206,132 @@ func TestBlockRegistry(t *testing.T) {
 	}
 	if d.TileSolid(BlockDoorPlc) {
 		t.Fatal("qapı bloku keçilə olmalıdır (non-solid)")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Part 4 — kilidlər, qapılar, blob v4
+// ---------------------------------------------------------------------------
+
+func TestLockGridAndEffective(t *testing.T) {
+	db := DefaultItemDB()
+	w := NewDefaultWorld("locktest", db)
+	// kiçik kilid (50,30) → radius 2 → xanalar 48..52 × 28..32
+	w.PlaceLock(50, 30, ItemSmallLock, 7, "Ali")
+	if l := w.SmallLockAt(50, 30); l == nil || l.OwnerName != "Ali" {
+		t.Fatal("kilid mərkəzi öz sahəsində olmalıdır")
+	}
+	if l := w.SmallLockAt(52, 32); l == nil {
+		t.Fatal("radius 2 → (52,32) sahə daxilindədir")
+	}
+	if l := w.SmallLockAt(53, 32); l != nil {
+		t.Fatal("(53,32) sahə xaricidir")
+	}
+	// WL yoxdur → effective = small lock
+	if l := w.EffectiveLockAt(52, 32); l == nil || l.Item != ItemSmallLock {
+		t.Fatal("WL olmayanda effective = small lock")
+	}
+	// WL qoyulur → kiçik kilid PASİV, effective hər yerdə WL
+	w.PlaceLock(10, 10, ItemWorldLock, 8, "Veli")
+	if l := w.EffectiveLockAt(52, 32); l == nil || l.Item != ItemWorldLock {
+		t.Fatal("WL qoyulanda kiçik kilidlər pasivləşir — effective = WL")
+	}
+	if l := w.EffectiveLockAt(0, 0); l == nil || l.Item != ItemWorldLock {
+		t.Fatal("WL bütün dünyanı əhatə edir")
+	}
+	// WL silinir → small lock yenidən aktiv
+	w.RemoveLock(10, 10)
+	if l := w.EffectiveLockAt(52, 32); l == nil || l.Item != ItemSmallLock {
+		t.Fatal("WL silinəndə small lock bərpa olunur")
+	}
+	// kilid bloku tile-da görünür
+	if w.Tile(50, 30) != BlockSmallLock {
+		t.Fatalf("kilid tile-ı yanlışdır: %d", w.Tile(50, 30))
+	}
+}
+
+func TestBlobV4LockDoorRoundtrip(t *testing.T) {
+	db := DefaultItemDB()
+	w := NewDefaultWorld("v4rt", db)
+	l1 := w.PlaceLock(50, 30, ItemSmallLock, 7, "Ali")
+	l1.Access["veli"] = struct{}{}
+	l1.Access["aysel"] = struct{}{}
+	w.PlaceLock(10, 10, ItemWorldLock, 8, "Veli")
+	w.SetDoorAttr(30, 25, &DoorAttr{TargetWorld: "dunya2", DoorID: "q1", Password: "sirre"})
+	// plant da qoyaq ki, v3+v4 qarışığı olsun
+	w.SetPlant(20, 20, &Plant{Item: 101, PlantedAt: time.Now(), HarvestAt: time.Now().Add(time.Hour)})
+
+	blob, err := w.EncodeBlob()
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	w2, err := DecodeBlob("v4rt", blob, db)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(w2.Locks) != 2 {
+		t.Fatalf("kilid sayı 2 olmalıdır: %d", len(w2.Locks))
+	}
+	var small, wl *Lock
+	for _, l := range w2.Locks {
+		if l.Item == ItemSmallLock {
+			small = l
+		}
+		if l.Item == ItemWorldLock {
+			wl = l
+		}
+	}
+	if small == nil || wl == nil {
+		t.Fatal("hər iki kilid gözlənilir")
+	}
+	if small.OwnerName != "Ali" || small.OwnerID != 7 || len(small.Access) != 2 {
+		t.Fatalf("small lock sahələri: %+v", small)
+	}
+	if !small.HasAccess("Veli") || !small.HasAccess("AYSEL") {
+		t.Fatal("access case-insensitive olmalıdır")
+	}
+	if wl.OwnerName != "Veli" {
+		t.Fatalf("WL sahibi: %s", wl.OwnerName)
+	}
+	// grid bərpası
+	if w2.EffectiveLockAt(60, 40) == nil || w2.EffectiveLockAt(60, 40).Item != ItemWorldLock {
+		t.Fatal("decode-dan sonra WL grid-i bərpa olunmalıdır")
+	}
+	if w2.EffectiveLockAt(52, 32) == nil || w2.EffectiveLockAt(52, 32).Item != ItemWorldLock {
+		t.Fatal("WL varkən small lock pasiv qalmalıdır (decode sonrası)")
+	}
+	// qapı
+	d := w2.DoorAt(30, 25)
+	if d == nil || d.TargetWorld != "dunya2" || d.DoorID != "q1" || d.Password != "sirre" {
+		t.Fatalf("qapı atributları: %+v", d)
+	}
+	// plant qorunub
+	if w2.PlantAt(20, 20) == nil {
+		t.Fatal("plant v4 blob-da qorunmalıdır")
+	}
+	// kilid tile-ları qorunub
+	if w2.Tile(50, 30) != BlockSmallLock || w2.Tile(10, 10) != BlockWorldLock {
+		t.Fatal("kilid tile-ları blob-da qorunmalıdır")
+	}
+}
+
+func TestBlobV3MigrationToV4(t *testing.T) {
+	// v3 blob (kilid/qapısız) düzgün dekod olunmalı
+	db := DefaultItemDB()
+	w := NewDefaultWorld("v3mig", db)
+	w.SetPlant(10, 10, &Plant{Item: 101, PlantedAt: time.Now(), HarvestAt: time.Now().Add(time.Hour)})
+	blob, err := w.EncodeBlob()
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	w2, err := DecodeBlob("v3mig", blob, db)
+	if err != nil {
+		t.Fatalf("v3 decode: %v", err)
+	}
+	if len(w2.Locks) != 0 || len(w2.Doors) != 0 {
+		t.Fatal("v3 blob-da kilid/qapı olmamalıdır")
+	}
+	if w2.PlantAt(10, 10) == nil {
+		t.Fatal("v3 plant qorunmalıdır")
 	}
 }

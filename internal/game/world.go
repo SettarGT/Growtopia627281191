@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/settargt/gtcore/internal/protocol"
@@ -70,7 +71,52 @@ type World struct {
 	Layers   [][]byte // [LayerCount][W*H]
 	Revision int64
 	Plants   map[int]*Plant // tileIndex -> plant (actor-owned)
+	Locks    []*Lock        // Part 4 §1: qoyulmuş kilidlər (actor-owned)
+	Doors    map[int]*DoorAttr // Part 4 §6: qapı atributları (tileIndex -> attr)
 	db       *ItemDB
+
+	// lockGrid — tileIndex → Locks index+1 (0 = kilid yoxdur). Rebuild yalnız
+	// kilid qoyulub/silinəndə baş verir → punch/place yolu O(1) qalır (TDD §1).
+	lockGrid []int32
+}
+
+// Lock — bir kilid blokunun qeydi (TDD Part 4 §1).
+// OwnerName yeganə avtoritetdir (adlar unikaldır); Access adları lowercase.
+type Lock struct {
+	Item      uint16 // kilid item id (20 WL, 23 Small, 24 Big, 25 Huge)
+	OwnerID   int64  // istifadəçi id (audit/log üçün)
+	OwnerName string
+	TileX     int
+	TileY     int
+	Access    map[string]struct{} // lowercase istifadəçi adları
+}
+
+// HasAccess — ad (case-insensitive) access list-dədirmi?
+func (l *Lock) HasAccess(name string) bool {
+	_, ok := l.Access[strings.ToLower(name)]
+	return ok
+}
+
+// IsOwner — istifadəçi bu kilidin sahibidirmi?
+func (l *Lock) IsOwner(name string, userID int64) bool {
+	return userID == l.OwnerID || strings.EqualFold(name, l.OwnerName)
+}
+
+// DoorAttr — qoyulmuş qapının atributları (TDD Part 4 §6).
+type DoorAttr struct {
+	TargetWorld string // boşdursa → hədəf təyin edilməyib
+	DoorID      string // hədəf dünyada konkret qapı yanına spawn (boş = spawn)
+	Password    string // boşdursa → şifrəsiz
+	OwnerID     int64  // qapını qoyan
+	OwnerName   string
+}
+
+// IsDoorOwner — qapını qoyan oyunçudurmu?
+func (d *DoorAttr) IsDoorOwner(name string, userID int64) bool {
+	if d == nil {
+		return false
+	}
+	return userID == d.OwnerID || strings.EqualFold(name, d.OwnerName)
 }
 
 // NewDefaultWorld generates the Part 2 test world: 100x60 tiles with a
@@ -82,7 +128,7 @@ func NewDefaultWorld(name string, db *ItemDB) *World {
 	}
 	w, h := DefaultWorldW, DefaultWorldH
 	world := &World{Name: name, W: w, H: h, Revision: 1, db: db,
-		Plants: map[int]*Plant{}}
+		Plants: map[int]*Plant{}, Doors: map[int]*DoorAttr{}}
 	world.Layers = make([][]byte, LayerCount)
 	for i := range world.Layers {
 		world.Layers[i] = make([]byte, w*h)
@@ -257,14 +303,191 @@ func (w *World) SetPlant(x, y int, p *Plant) {
 	w.Plants[key] = p
 }
 
-// EncodeBlob serializes the layered grid + plants and compresses it with zlib.
+// ---------------------------------------------------------------------------
+// Kilidlər (TDD Part 4 §1) — bütün metodlar room actor threadində çağrılır.
+// ---------------------------------------------------------------------------
+
+// RebuildLockGrid — kilid sahələrini O(1) sorğu gridinə çevirir.
+// Yalnız kilid qoyulub/silinəndə çağrılır (амortizasiya olunmuş O(kilid sayı)).
+func (w *World) RebuildLockGrid() {
+	w.lockGrid = make([]int32, w.W*w.H)
+	for i, l := range w.Locks {
+		r := w.lockRadius(l.Item)
+		if r < 0 {
+			continue
+		}
+		if r == 0 { // World Lock — bütün dünya
+			for j := range w.lockGrid {
+				w.lockGrid[j] = int32(i + 1)
+			}
+			continue
+		}
+		for dy := -r; dy <= r; dy++ {
+			for dx := -r; dx <= r; dx++ {
+				x, y := l.TileX+dx, l.TileY+dy
+				if x < 0 || y < 0 || x >= w.W || y >= w.H {
+					continue
+				}
+				w.lockGrid[y*w.W+x] = int32(i + 1)
+			}
+		}
+	}
+}
+
+// lockRadius — kilid iteminin radiusunu ItemDB-dən alır.
+func (w *World) lockRadius(item uint16) int {
+	if w.db == nil {
+		return -1
+	}
+	return w.db.LockRadiusOf(item)
+}
+
+// WorldLock — dünyadaki World Lock (yoxdursa nil).
+func (w *World) WorldLock() *Lock {
+	for _, l := range w.Locks {
+		if l.Item == ItemWorldLock {
+			return l
+		}
+	}
+	return nil
+}
+
+// SmallLockAt — bu xananı əhatə edən qeyri-WL kilid (yoxdursa nil).
+func (w *World) SmallLockAt(x, y int) *Lock {
+	if w.lockGrid == nil || !w.InBounds(x, y) {
+		return nil
+	}
+	idx := w.lockGrid[y*w.W+x]
+	if idx <= 0 {
+		return nil
+	}
+	l := w.Locks[idx-1]
+	if l == nil || l.Item == ItemWorldLock {
+		return nil
+	}
+	return l
+}
+
+// EffectiveLockAt — TDD §1 icazə zənciri üçün effektiv kilid:
+// WL varsa → kiçik kilidlər PASİVDİR, hər yerdə WL qaytarılır;
+// yoxsa xananı əhatə edən kiçik kilid.
+func (w *World) EffectiveLockAt(x, y int) *Lock {
+	if wl := w.WorldLock(); wl != nil {
+		return wl
+	}
+	return w.SmallLockAt(x, y)
+}
+
+// PlaceLock — kilid blokunu qoyur: FG tile + Lock qeydi + grid rebuild.
+// WL artıq varsa və ya yeni WL qoyulursa xüsusi qaydalar room-da yoxlanılır.
+func (w *World) PlaceLock(x, y int, item uint16, ownerID int64, ownerName string) *Lock {
+	if !w.InBounds(x, y) {
+		return nil
+	}
+	l := &Lock{
+		Item:      item,
+		OwnerID:   ownerID,
+		OwnerName: ownerName,
+		TileX:     x,
+		TileY:     y,
+		Access:    map[string]struct{}{},
+	}
+	w.Locks = append(w.Locks, l)
+	w.SetLayerTile(LayerFG, x, y, byte(item))
+	w.RebuildLockGrid()
+	return l
+}
+
+// LockAtTile — öz TILE-ı bu koordinatda olan kilid (bloku qıranda).
+func (w *World) LockAtTile(x, y int) *Lock {
+	for _, l := range w.Locks {
+		if l.TileX == x && l.TileY == y {
+			return l
+		}
+	}
+	return nil
+}
+
+// RemoveLock — kilidi (öz tile-ından) silir, tile-ı təmizləyir, grid-i rebuild.
+func (w *World) RemoveLock(x, y int) *Lock {
+	for i, l := range w.Locks {
+		if l.TileX == x && l.TileY == y {
+			w.Locks = append(w.Locks[:i], w.Locks[i+1:]...)
+			if w.InBounds(x, y) && int(w.LayerTile(LayerFG, x, y)) == int(l.Item) {
+				w.SetLayerTile(LayerFG, x, y, BlockAir)
+			}
+			w.RebuildLockGrid()
+			return l
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Qapılar (TDD Part 4 §6)
+// ---------------------------------------------------------------------------
+
+// DoorAt — bu xanadakı qapı atributları (yoxdursa nil).
+func (w *World) DoorAt(x, y int) *DoorAttr {
+	if w.Doors == nil || !w.InBounds(x, y) {
+		return nil
+	}
+	return w.Doors[y*w.W+x]
+}
+
+// SetDoorAttr — qapı atributlarını yazır (attr==nil → sil).
+func (w *World) SetDoorAttr(x, y int, attr *DoorAttr) {
+	if w.Doors == nil {
+		w.Doors = map[int]*DoorAttr{}
+	}
+	if !w.InBounds(x, y) {
+		return
+	}
+	key := y*w.W + x
+	if attr == nil {
+		delete(w.Doors, key)
+		return
+	}
+	w.Doors[key] = attr
+}
+
+// ---------------------------------------------------------------------------
+// Blob v4 (TDD Part 4) — kilidlər və qapılar blob-a yazılır/oxunur.
+// ---------------------------------------------------------------------------
+
+// writeBlobStr — blob-a [u8 len][bytes] yazır (klient protokolundan asılı deyil).
+func writeBlobStr(buf *bytes.Buffer, s string) {
+	if len(s) > 255 {
+		s = s[:255]
+	}
+	buf.WriteByte(byte(len(s)))
+	buf.WriteString(s)
+}
+
+func readBlobStr(b []byte, off int) (string, int, error) {
+	if off >= len(b) {
+		return "", off, fmt.Errorf("world: blob string kəsilib")
+	}
+	n := int(b[off])
+	off++
+	if off+n > len(b) {
+		return "", off, fmt.Errorf("world: blob string kəsilib")
+	}
+	return string(b[off : off+n]), off + n, nil
+}
+
+// EncodeBlob serializes the layered grid + plants + locks + doors and
+// compresses it with zlib.
 //
-// Layout (v3): [u16 width][u16 height][u8 layerCount=3]
+// Layout (v4): [u16 width][u16 height][u8 layerCount=3]
 //              [layer0 (fg) w*h][layer1 (bg) w*h][layer2 (overlay) w*h]
 //              [u16 plantCount] x {[u16 tx][u16 ty][u16 item]
 //                                  [u32 plantedAtSec][u32 harvestAtSec]}
-// v2 = layers-only (uzunluq dəqiq 5+3wh), v1 = tək layer (4+wh) — hər ikisi
-// DecodeBlob tərəfindən avtomatik miqrasiya olunur.
+//              [u16 lockCount] x {[u16 tx][u16 ty][u16 item][i64 ownerID]
+//                                 [str ownerName][u8 n][n × str access]}
+//              [u16 doorCount] x {[u16 tx][u16 ty][str target][str id][str pass]}
+// v3 = plants-only, v2 = layers-only, v1 = tək layer — hamısı DecodeBlob
+// tərəfindən avtomatik miqrasiya olunur.
 // Bu, həm S2CWorldData paketi, həm bazadakı worlds.data hüceyrəsidir.
 func (w *World) EncodeBlob() ([]byte, error) {
 	var raw bytes.Buffer
@@ -297,6 +520,55 @@ func (w *World) EncodeBlob() ([]byte, error) {
 	raw.Write(cntBuf[:])
 	raw.Write(pl.Bytes())
 
+	// --- locks (v4 bölməsi) ---
+	var lk bytes.Buffer
+	for _, l := range w.Locks {
+		var rec [14]byte
+		binary.LittleEndian.PutUint16(rec[0:2], uint16(l.TileX))
+		binary.LittleEndian.PutUint16(rec[2:4], uint16(l.TileY))
+		binary.LittleEndian.PutUint16(rec[4:6], l.Item)
+		binary.LittleEndian.PutUint64(rec[6:14], uint64(l.OwnerID))
+		lk.Write(rec[:])
+		writeBlobStr(&lk, l.OwnerName)
+		n := len(l.Access)
+		if n > 255 {
+			n = 255
+		}
+		lk.WriteByte(byte(n))
+		i := 0
+		for name := range l.Access {
+			if i >= n {
+				break
+			}
+			writeBlobStr(&lk, name)
+			i++
+		}
+	}
+	var lkCnt [2]byte
+	binary.LittleEndian.PutUint16(lkCnt[:], uint16(len(w.Locks)))
+	raw.Write(lkCnt[:])
+	raw.Write(lk.Bytes())
+
+	// --- doors (v4 bölməsi) ---
+	var dr bytes.Buffer
+	for key, d := range w.Doors {
+		var rec [4]byte
+		binary.LittleEndian.PutUint16(rec[0:2], uint16(key%w.W))
+		binary.LittleEndian.PutUint16(rec[2:4], uint16(key/w.W))
+		dr.Write(rec[:])
+		writeBlobStr(&dr, d.TargetWorld)
+		writeBlobStr(&dr, d.DoorID)
+		writeBlobStr(&dr, d.Password)
+		var own [8]byte
+		binary.LittleEndian.PutUint64(own[:], uint64(d.OwnerID))
+		dr.Write(own[:])
+		writeBlobStr(&dr, d.OwnerName)
+	}
+	var drCnt [2]byte
+	binary.LittleEndian.PutUint16(drCnt[:], uint16(len(w.Doors)))
+	raw.Write(drCnt[:])
+	raw.Write(dr.Bytes())
+
 	var out bytes.Buffer
 	zw := zlib.NewWriter(&out)
 	if _, err := zw.Write(raw.Bytes()); err != nil {
@@ -316,8 +588,8 @@ func (w *World) EncodeBlobTiles() ([]byte, error) {
 	return w.EncodeBlob()
 }
 
-// DecodeBlob inflates and parses a world blob (v3 plants, v2 layered,
-// v1 Part 1 single-layer — transparent migration).
+// DecodeBlob inflates and parses a world blob (v4 locks+doors, v3 plants,
+// v2 layered, v1 Part 1 single-layer — transparent migration).
 func DecodeBlob(name string, blob []byte, db *ItemDB) (*World, error) {
 	if db == nil {
 		db = DefaultItemDB()
@@ -341,22 +613,25 @@ func DecodeBlob(name string, blob []byte, db *ItemDB) (*World, error) {
 	}
 	area := w * h
 
-	world := &World{Name: name, W: w, H: h, db: db, Plants: map[int]*Plant{}}
+	world := &World{Name: name, W: w, H: h, db: db, Plants: map[int]*Plant{},
+		Doors: map[int]*DoorAttr{}}
 
-	// v2/v3: [5-byte header][3 layers]...
+	// v2/v3/v4: [5-byte header][3 layers]...
 	if raw[4] == LayerCount && len(raw) >= 5+LayerCount*area {
 		world.Layers = make([][]byte, LayerCount)
 		for l := 0; l < LayerCount; l++ {
 			world.Layers[l] = make([]byte, area)
 			copy(world.Layers[l], raw[5+l*area:5+(l+1)*area])
 		}
-		// v3: qalan baytlar plant bölməsidir
+		// v3: plant sayı + qeydlər; ondan sonrakı baytlar v4 bölmələridir
 		rest := raw[5+LayerCount*area:]
 		if len(rest) >= 2 {
 			n := int(binary.LittleEndian.Uint16(rest[0:2]))
-			if len(rest) == 2+14*n {
+			if len(rest) >= 2+14*n {
+				off := 2
 				for i := 0; i < n; i++ {
-					rec := rest[2+14*i : 2+14*(i+1)]
+					rec := rest[off : off+14]
+					off += 14
 					x := int(binary.LittleEndian.Uint16(rec[0:2]))
 					y := int(binary.LittleEndian.Uint16(rec[2:4]))
 					item := binary.LittleEndian.Uint16(rec[4:6])
@@ -370,10 +645,107 @@ func DecodeBlob(name string, blob []byte, db *ItemDB) (*World, error) {
 						}
 					}
 				}
+				rest = rest[off:]
+				// --- v4: kilidlər ---
+				if len(rest) >= 2 {
+					lkN := int(binary.LittleEndian.Uint16(rest[0:2]))
+					off = 2
+					for i := 0; i < lkN; i++ {
+						if off+14 > len(rest) {
+							return nil, fmt.Errorf("world: kilid qeydi kəsılıb")
+						}
+						rec := rest[off : off+14]
+						off += 14
+						tx := int(binary.LittleEndian.Uint16(rec[0:2]))
+						ty := int(binary.LittleEndian.Uint16(rec[2:4]))
+						item := binary.LittleEndian.Uint16(rec[4:6])
+						ownerID := int64(binary.LittleEndian.Uint64(rec[6:14]))
+						ownerName, o2, err := readBlobStr(rest, off)
+						if err != nil {
+							return nil, err
+						}
+						off = o2
+						if off >= len(rest) {
+							return nil, fmt.Errorf("world: kilid access bölməsi kəsılıb")
+						}
+						aN := int(rest[off])
+						off++
+						access := make(map[string]struct{}, aN)
+						for j := 0; j < aN; j++ {
+							an, o3, err := readBlobStr(rest, off)
+							if err != nil {
+								return nil, err
+							}
+							off = o3
+							access[strings.ToLower(an)] = struct{}{}
+						}
+						if world.InBounds(tx, ty) && db.IsLock(item) {
+							world.Locks = append(world.Locks, &Lock{
+								Item: item, OwnerID: ownerID, OwnerName: ownerName,
+								TileX: tx, TileY: ty, Access: access,
+							})
+						}
+					}
+					rest = rest[off:]
+					// --- v4: qapılar ---
+					if len(rest) >= 2 {
+						drN := int(binary.LittleEndian.Uint16(rest[0:2]))
+						off = 2
+						for i := 0; i < drN; i++ {
+							if off+4 > len(rest) {
+								return nil, fmt.Errorf("world: qapı qeydi kəsılıb")
+							}
+							rec := rest[off : off+4]
+							off += 4
+							tx := int(binary.LittleEndian.Uint16(rec[0:2]))
+							ty := int(binary.LittleEndian.Uint16(rec[2:4]))
+							target, o2, err := readBlobStr(rest, off)
+							if err != nil {
+								return nil, err
+							}
+							off = o2
+							doorID, o3, err := readBlobStr(rest, off)
+							if err != nil {
+								return nil, err
+							}
+							off = o3
+							pass, o4, err := readBlobStr(rest, off)
+							if err != nil {
+								return nil, err
+							}
+							off = o4
+							if off+8 > len(rest) {
+								return nil, fmt.Errorf("world: qapı sahibi kəsılıb")
+							}
+							ownerID := int64(binary.LittleEndian.Uint64(rest[off : off+8]))
+							off += 8
+							ownerName, o5, err := readBlobStr(rest, off)
+							if err != nil {
+								return nil, err
+							}
+							off = o5
+							if world.InBounds(tx, ty) {
+								world.Doors[ty*w+tx] = &DoorAttr{
+									TargetWorld: target, DoorID: doorID, Password: pass,
+									OwnerID: ownerID, OwnerName: ownerName,
+								}
+							}
+						}
+						rest = rest[off:]
+						if len(rest) != 0 {
+							return nil, fmt.Errorf("world: blob-da artıq bayt (%d)", len(rest))
+						}
+					} else if len(rest) != 0 {
+						return nil, fmt.Errorf("world: qapı bölməsi xətalı (%d bayt)", len(rest))
+					}
+				} else if len(rest) != 0 {
+					return nil, fmt.Errorf("world: kilid bölməsi xətalı (%d bayt)", len(rest))
+				}
 			} else if len(rest) != 0 {
 				return nil, fmt.Errorf("world: plant bölməsi xətalı (%d bayt)", len(rest))
 			}
 		}
+		world.RebuildLockGrid()
 		return world, nil
 	}
 

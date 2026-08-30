@@ -263,7 +263,7 @@ func (s *Server) handlePacket(sess *Session, data []byte) {
 			s.stats.spoofed.Add(1) // forged session id
 			return
 		}
-		s.games.PushInput(sess.room, sess, *p)
+		s.games.PushInput(sess.Room(), sess, *p)
 
 	case protocol.C2SPing:
 		p, err := protocol.DecodePing(data)
@@ -290,7 +290,7 @@ func (s *Server) handlePacket(sess *Session, data []byte) {
 			s.stats.spoofed.Add(1)
 			return
 		}
-		s.games.PushPunch(sess.room, sess, *p)
+		s.games.PushPunch(sess.Room(), sess, *p)
 
 	case protocol.C2SPlace:
 		p, err := protocol.DecodePlace(data)
@@ -302,7 +302,7 @@ func (s *Server) handlePacket(sess *Session, data []byte) {
 			s.stats.spoofed.Add(1)
 			return
 		}
-		s.games.PushPlace(sess.room, sess, *p)
+		s.games.PushPlace(sess.Room(), sess, *p)
 
 	case protocol.C2SDropItem:
 		p, err := protocol.DecodeDropItem(data)
@@ -314,7 +314,140 @@ func (s *Server) handlePacket(sess *Session, data []byte) {
 			s.stats.spoofed.Add(1)
 			return
 		}
-		s.games.PushDropItem(sess.room, sess, *p)
+		s.games.PushDropItem(sess.Room(), sess, *p)
+
+	// --- Part 4 (protokol v4): chat, trade, kilid, qapı, dünya, mağaza ---
+	case protocol.C2SChat:
+		p, err := protocol.DecodeChat(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		if sess.kind == "udp" && p.SessionID != sess.id {
+			s.stats.spoofed.Add(1)
+			return
+		}
+		s.games.PushChat(sess.Room(), sess, *p)
+
+	case protocol.C2STradeReq:
+		p, err := protocol.DecodeTradeReq(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		if sess.kind == "udp" && p.SessionID != sess.id {
+			s.stats.spoofed.Add(1)
+			return
+		}
+		s.games.PushTradeReq(sess.Room(), sess, *p)
+
+	case protocol.C2STradeOffer:
+		p, err := protocol.DecodeTradeOffer(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		if sess.kind == "udp" && p.SessionID != sess.id {
+			s.stats.spoofed.Add(1)
+			return
+		}
+		s.games.PushTradeOffer(sess.Room(), sess, *p)
+
+	case protocol.C2STradeAccept:
+		p, err := protocol.DecodeTradeAccept(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		if sess.kind == "udp" && p.SessionID != sess.id {
+			s.stats.spoofed.Add(1)
+			return
+		}
+		s.games.PushTradeAccept(sess.Room(), sess, *p)
+
+	case protocol.C2STradeCancel:
+		p, err := protocol.DecodeTradeCancel(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		if sess.kind == "udp" && p.SessionID != sess.id {
+			s.stats.spoofed.Add(1)
+			return
+		}
+		s.games.PushTradeCancel(sess.Room(), sess, *p)
+
+	case protocol.C2SLockManage:
+		p, err := protocol.DecodeLockManage(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		if sess.kind == "udp" && p.SessionID != sess.id {
+			s.stats.spoofed.Add(1)
+			return
+		}
+		s.games.PushLockManage(sess.Room(), sess, *p)
+
+	case protocol.C2SDoorSet:
+		p, err := protocol.DecodeDoorSet(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		if sess.kind == "udp" && p.SessionID != sess.id {
+			s.stats.spoofed.Add(1)
+			return
+		}
+		s.games.PushDoorSet(sess.Room(), sess, *p)
+
+	case protocol.C2SDoorEnter:
+		p, err := protocol.DecodeDoorEnter(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		if sess.kind == "udp" && p.SessionID != sess.id {
+			s.stats.spoofed.Add(1)
+			return
+		}
+		s.games.PushDoorEnter(sess.Room(), sess, *p)
+
+	case protocol.C2SSwitchWorld:
+		p, err := protocol.DecodeSwitchWorld(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		if sess.kind == "udp" && p.SessionID != sess.id {
+			s.stats.spoofed.Add(1)
+			return
+		}
+		s.games.PushSwitchWorld(sess.Room(), sess, *p)
+
+	case protocol.C2SStoreBuy:
+		p, err := protocol.DecodeStoreBuy(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		if sess.kind == "udp" && p.SessionID != sess.id {
+			s.stats.spoofed.Add(1)
+			return
+		}
+		s.games.PushStoreBuy(sess.Room(), sess, *p)
+
+	case protocol.C2SCompress:
+		p, err := protocol.DecodeCompress(data)
+		if err != nil {
+			s.stats.malformed.Add(1)
+			return
+		}
+		if sess.kind == "udp" && p.SessionID != sess.id {
+			s.stats.spoofed.Add(1)
+			return
+		}
+		s.games.PushCompress(sess.Room(), sess, *p)
 
 	case protocol.C2SLogout:
 		s.log.Info("client logged out", "user", sess.username)
@@ -395,7 +528,7 @@ func (s *Server) registerSession(sess *Session, res *auth.Result, pkt *protocol.
 		s.kickSession(sess, protocol.FailProtocol, "dünyaya qoşulma alınmadı")
 		return
 	}
-	sess.room = room
+	sess.SetRoom(room)
 
 	s.log.Info("login ok",
 		"user", sess.username, "uid", res.User.ID,
@@ -615,7 +748,7 @@ func (s *Server) doUDPLogin(data []byte, addr *net.UDPAddr) {
 		s.kickSession(sess, protocol.FailProtocol, "dünyaya qoşulma alınmadı")
 		return
 	}
-	sess.room = room
+	sess.SetRoom(room)
 
 	s.log.Info("udp login ok",
 		"user", sess.username, "uid", res.User.ID,
@@ -644,7 +777,7 @@ func (s *Server) removeSession(sess *Session) {
 	}
 	s.mu.Unlock()
 
-	s.games.Leave(sess.room, sess)
+	s.games.Leave(sess.Room(), sess)
 	if sess.authed.Load() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		if err := s.presence.SetOffline(ctx, sess.userID); err != nil {

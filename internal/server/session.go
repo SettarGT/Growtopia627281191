@@ -27,7 +27,9 @@ type Session struct {
 	closed        atomic.Bool
 	closeOnce     sync.Once
 
-	room *game.Room // set once after join, read-only afterwards
+	// room — hazırkı otaq (dünya keçidində dəyişir, atomik oxu/yaz;
+	// TDD Part 4 §6 World Router)
+	room atomic.Pointer[game.Room]
 
 	out  chan []byte
 	done chan struct{}
@@ -46,6 +48,12 @@ type Session struct {
 
 // ID implements game.SessionRef.
 func (s *Session) ID() uint32 { return s.id }
+
+// SetRoom implements game.SessionRef (world switch rebind).
+func (s *Session) SetRoom(r *game.Room) { s.room.Store(r) }
+
+// Room returns the current room (nil before join).
+func (s *Session) Room() *game.Room { return s.room.Load() }
 
 // Username implements game.SessionRef.
 func (s *Session) Username() string { return s.username }

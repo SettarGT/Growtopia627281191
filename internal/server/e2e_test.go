@@ -473,7 +473,7 @@ func TestPlaceBlockFromInventory(t *testing.T) {
 	dirt := uint16(0)
 	for _, s := range inv.Slots {
 		if s.ItemID == uint16(game.BlockDirt) {
-			dirt = s.Count
+			dirt += s.Count // bir neçə slot yığıla bilər (max 200/slot)
 		}
 	}
 	if dirt != starter(t, game.BlockDirt)-1 {
@@ -546,7 +546,7 @@ func TestDropItemAndMagnetPickup(t *testing.T) {
 	dirt := uint16(0)
 	for _, s := range inv.Slots {
 		if s.ItemID == uint16(game.BlockDirt) {
-			dirt = s.Count
+			dirt += s.Count // bir neçə slot yığıla bilər (max 200/slot)
 		}
 	}
 	if dirt != starter(t, game.BlockDirt)-1 {
@@ -564,7 +564,7 @@ func TestDropItemAndMagnetPickup(t *testing.T) {
 	dirt = 0
 	for _, s := range inv.Slots {
 		if s.ItemID == uint16(game.BlockDirt) {
-			dirt = s.Count
+			dirt += s.Count // bir neçə slot yığıla bilər (max 200/slot)
 		}
 	}
 	if dirt != starter(t, game.BlockDirt) {

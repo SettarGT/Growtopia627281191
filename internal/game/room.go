@@ -26,6 +26,9 @@ type SessionRef interface {
 	Send(b []byte) bool // non-blocking enqueue to the outbound queue
 	Kick(code byte, msg string)
 	Kind() string // "ws" or "udp"
+	// SetRoom — dünya keçidində sessiyanın room göstəricisini yenidən
+	// bağlayır (TDD Part 4 §6): yeni paketlər yeni otağa yönlənir.
+	SetRoom(r *Room)
 }
 
 // Options configures the world simulation.
@@ -41,13 +44,13 @@ type Options struct {
 // Drop physics/lifecycle constants (TDD Part 2 §4).
 const (
 	DropSize        = 12.0 // px, half = 6
-	DropGravity    = 1400.0
-	DropMaxFall    = 500.0
-	MagnetRadius   = 40.0 // "1 blokluğuna yaxınlaşdıqda" — maqnit effekt
-	PickupRadius   = 22.0
-	DropDespawn    = time.Hour // 1 saat sonra avtomatik silinir
-	MaxDropsInWorld = 200      // yaddaş qoruması: ən köhnə drop silinir
-	dropIDBase     = 0x40000000 // drop id-lər sessiya id-lərindən ayrılır
+	DropGravity     = 1400.0
+	DropMaxFall     = 500.0
+	MagnetRadius    = 40.0 // "1 blokluğuna yaxınlaşdıqda" — maqnit effekt
+	PickupRadius    = 22.0
+	DropDespawn     = time.Hour  // 1 saat sonra avtomatik silinir
+	MaxDropsInWorld = 200        // yaddaş qoruması: ən köhnə drop silinir
+	dropIDBase      = 0x40000000 // drop id-lər sessiya id-lərindən ayrılır
 
 	invSaveInterval = 5 * time.Second
 	hazardCooldown  = 600 * time.Millisecond
@@ -72,19 +75,39 @@ type Manager struct {
 	wg    sync.WaitGroup
 
 	// observability (atomics, safe from any goroutine)
-	savesTotal     atomic.Int64
-	lastSaveMs     atomic.Int64
-	lastSaveRaw    atomic.Int64
-	lastSaveBlob   atomic.Int64
-	lastSaveAtUnix atomic.Int64
-	dropsSpawned   atomic.Int64
-	dropsPicked    atomic.Int64
-	placesAccepted atomic.Int64
-	placesRejected atomic.Int64
+	savesTotal      atomic.Int64
+	lastSaveMs      atomic.Int64
+	lastSaveRaw     atomic.Int64
+	lastSaveBlob    atomic.Int64
+	lastSaveAtUnix  atomic.Int64
+	dropsSpawned    atomic.Int64
+	dropsPicked     atomic.Int64
+	placesAccepted  atomic.Int64
+	placesRejected  atomic.Int64
 	punchesRejected atomic.Int64
-	plantsPlanted  atomic.Int64
-	plantsSpliced  atomic.Int64
+	plantsPlanted   atomic.Int64
+	plantsSpliced   atomic.Int64
 	plantsHarvested atomic.Int64
+
+	// Part 4
+	locksPlaced   atomic.Int64
+	locksBroken   atomic.Int64
+	tradesDone    atomic.Int64
+	tradesFailed  atomic.Int64
+	chatsSeen     atomic.Int64
+	broadcasts    atomic.Int64
+	worldSwitches atomic.Int64
+
+	// presence — bütün onlayn oyunçular (userID → ad+dünya); /find üçün
+	presenceMu sync.Mutex
+	presence   map[int64]presenceEnt
+}
+
+// presenceEnt — onlayn oyunçunun qeydi (/find komandası).
+type presenceEnt struct {
+	Name   string
+	World  string
+	UserID int64
 }
 
 // NewManager creates the world manager.
@@ -110,8 +133,9 @@ func NewManager(st store.Worlds, inv store.Inventory, log *slog.Logger, opts Opt
 		}
 	}
 	return &Manager{opts: opts, store: st, inv: inv, db: db, log: log,
-		rng:   rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(os.Getpid()))),
-		rooms: map[string]*Room{}}
+		rng:      rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(os.Getpid()))),
+		rooms:    map[string]*Room{},
+		presence: map[int64]presenceEnt{}}
 }
 
 // ItemDB returns the loaded item database (for /items.json serving).
@@ -237,6 +261,96 @@ func (m *Manager) PushDropItem(room *Room, sess SessionRef, d protocol.DropItem)
 	room.push(event{kind: evDropItem, sess: sess, dropItem: d})
 }
 
+// --- Part 4: yeni paketlərin room actor-una yönləndirilməsi ---
+
+// PushChat routes a chat message / command into the room actor.
+func (m *Manager) PushChat(room *Room, sess SessionRef, p protocol.Chat) {
+	if room == nil {
+		return
+	}
+	room.push(event{kind: evChat, sess: sess, p4: p})
+}
+
+// PushTradeReq routes a trade invite/accept into the room actor.
+func (m *Manager) PushTradeReq(room *Room, sess SessionRef, p protocol.TradeReq) {
+	if room == nil {
+		return
+	}
+	room.push(event{kind: evTradeReq, sess: sess, p4: p})
+}
+
+// PushTradeOffer routes a trade offer change into the room actor.
+func (m *Manager) PushTradeOffer(room *Room, sess SessionRef, p protocol.TradeOffer) {
+	if room == nil {
+		return
+	}
+	room.push(event{kind: evTradeOffer, sess: sess, p4: p})
+}
+
+// PushTradeAccept routes a trade acceptance into the room actor.
+func (m *Manager) PushTradeAccept(room *Room, sess SessionRef, p protocol.TradeAccept) {
+	if room == nil {
+		return
+	}
+	room.push(event{kind: evTradeAccept, sess: sess, p4: p})
+}
+
+// PushTradeCancel routes a trade cancellation into the room actor.
+func (m *Manager) PushTradeCancel(room *Room, sess SessionRef, p protocol.TradeCancel) {
+	if room == nil {
+		return
+	}
+	room.push(event{kind: evTradeCancel, sess: sess, p4: p})
+}
+
+// PushLockManage routes a lock access-list change into the room actor.
+func (m *Manager) PushLockManage(room *Room, sess SessionRef, p protocol.LockManage) {
+	if room == nil {
+		return
+	}
+	room.push(event{kind: evLockManage, sess: sess, p4: p})
+}
+
+// PushDoorSet routes a door attribute change into the room actor.
+func (m *Manager) PushDoorSet(room *Room, sess SessionRef, p protocol.DoorSet) {
+	if room == nil {
+		return
+	}
+	room.push(event{kind: evDoorSet, sess: sess, p4: p})
+}
+
+// PushDoorEnter routes a door traversal into the room actor.
+func (m *Manager) PushDoorEnter(room *Room, sess SessionRef, p protocol.DoorEnter) {
+	if room == nil {
+		return
+	}
+	room.push(event{kind: evDoorEnter, sess: sess, p4: p})
+}
+
+// PushSwitchWorld routes a world-switch request into the room actor.
+func (m *Manager) PushSwitchWorld(room *Room, sess SessionRef, p protocol.SwitchWorld) {
+	if room == nil {
+		return
+	}
+	room.push(event{kind: evSwitchWorld, sess: sess, p4: p})
+}
+
+// PushStoreBuy routes a store purchase into the room actor.
+func (m *Manager) PushStoreBuy(room *Room, sess SessionRef, p protocol.StoreBuy) {
+	if room == nil {
+		return
+	}
+	room.push(event{kind: evStoreBuy, sess: sess, p4: p})
+}
+
+// PushCompress routes a currency compress into the room actor.
+func (m *Manager) PushCompress(room *Room, sess SessionRef, p protocol.Compress) {
+	if room == nil {
+		return
+	}
+	room.push(event{kind: evCompress, sess: sess, p4: p})
+}
+
 // Flush asks every loaded room to persist immediately (admin endpoint).
 func (m *Manager) Flush() {
 	m.mu.RLock()
@@ -314,6 +428,19 @@ const (
 	evDropItem
 	evFlush
 	evStop
+	// --- Part 4 (TDD §4-§7) ---
+	evChat
+	evTradeReq
+	evTradeOffer
+	evTradeAccept
+	evTradeCancel
+	evLockManage
+	evDoorSet
+	evDoorEnter
+	evSwitchWorld
+	evStoreBuy
+	evCompress
+	evBroadcast
 )
 
 type event struct {
@@ -323,16 +450,21 @@ type event struct {
 	punch    protocol.Punch
 	place    protocol.Place
 	dropItem protocol.DropItem
+	p4       any    // Part 4 paketi (typed protocol struct)
+	spawnAt  string // evJoin üçün: hədəf qapı id (dünya keçidində)
+	raw      []byte // evBroadcast üçün: hazır paket
 }
 
 type playerEnt struct {
 	name      string
+	userID    int64
 	state     PlayerState
 	queue     []protocol.Input // pending inputs to simulate
 	lastMask  byte
 	lastSeq   uint32
 	lastPunch time.Time
 	lastPlace time.Time
+	lastChat  time.Time // Part 4 §5: chat spam filtri
 
 	inv      *Inventory // slotlu inventar (actor-owned, atomik əməliyyatlar)
 	invDirty bool
@@ -343,11 +475,11 @@ type playerEnt struct {
 }
 
 type dropEnt struct {
-	id    uint32
-	item  uint16
-	count uint16
-	x, y  float64
-	vx, vy float64
+	id        uint32
+	item      uint16
+	count     uint16
+	x, y      float64
+	vx, vy    float64
 	spawnedAt time.Time
 	// noFitUntil: inventarı dolu oyunçu üçün pickup backoff —
 	// hər tick yenidən cəhd edib "Inventory Full" spam etməmək üçün.
@@ -372,13 +504,17 @@ type Room struct {
 	damage   map[int]dmgEntry // key: (layer<<28)|(y*W+x) — bounded by W,H ≤ 512
 	drops    map[uint32]*dropEnt
 
-	dirty      bool
-	lastSaveAt time.Time
-	emptySince time.Time
-	tick       uint32
-	simDT      float64
-	nextDropID uint32
-	events     chan event
+	// --- Part 4 (actor-owned) ---
+	trades       map[uint32]*tradeState // iştirakçı entity → aktiv ticarət
+	tradeInvites map[uint32]tradeInvite // hədəf entity → gözləyən dəvət
+
+	dirty       bool
+	lastSaveAt  time.Time
+	emptySince  time.Time
+	tick        uint32
+	simDT       float64
+	nextDropID  uint32
+	events      chan event
 	stoppedFlag atomic.Bool
 	lastInvSave time.Time
 
@@ -401,18 +537,20 @@ func (ErrClosed) Error() string { return "game: room closed" }
 
 func newRoom(m *Manager, world *World) *Room {
 	return &Room{
-		name:        world.Name,
-		world:       world,
-		mgr:         m,
-		log:         m.log.With("world", world.Name),
-		sessions:    map[uint32]SessionRef{},
-		players:     map[uint32]*playerEnt{},
-		damage:      map[int]dmgEntry{},
-		drops:       map[uint32]*dropEnt{},
-		lastSaveAt:  time.Now(),
-		simDT:       1.0 / float64(m.opts.SimRate),
-		nextDropID:  dropIDBase,
-		events:      make(chan event, 1024),
+		name:         world.Name,
+		world:        world,
+		mgr:          m,
+		log:          m.log.With("world", world.Name),
+		sessions:     map[uint32]SessionRef{},
+		players:      map[uint32]*playerEnt{},
+		damage:       map[int]dmgEntry{},
+		drops:        map[uint32]*dropEnt{},
+		trades:       map[uint32]*tradeState{},
+		tradeInvites: map[uint32]tradeInvite{},
+		lastSaveAt:   time.Now(),
+		simDT:        1.0 / float64(m.opts.SimRate),
+		nextDropID:   dropIDBase,
+		events:       make(chan event, 1024),
 	}
 }
 
@@ -478,7 +616,7 @@ func (r *Room) Run() {
 func (r *Room) handle(ev event) bool {
 	switch ev.kind {
 	case evJoin:
-		r.join(ev.sess)
+		r.joinAt(ev.sess, ev.spawnAt)
 		return false
 	case evLeave:
 		r.remove(ev.sess.ID())
@@ -505,6 +643,67 @@ func (r *Room) handle(ev event) bool {
 	case evDropItem:
 		r.dropItem(ev.sess, ev.dropItem)
 		return false
+	// --- Part 4 ---
+	case evChat:
+		if c, ok := ev.p4.(protocol.Chat); ok {
+			r.chat(ev.sess, c)
+		}
+		return false
+	case evTradeReq:
+		if p, ok := ev.p4.(protocol.TradeReq); ok {
+			r.tradeReq(ev.sess, p)
+		}
+		return false
+	case evTradeOffer:
+		if p, ok := ev.p4.(protocol.TradeOffer); ok {
+			r.tradeOffer(ev.sess, p)
+		}
+		return false
+	case evTradeAccept:
+		if p, ok := ev.p4.(protocol.TradeAccept); ok {
+			r.tradeAccept(ev.sess, p)
+		}
+		return false
+	case evTradeCancel:
+		if p, ok := ev.p4.(protocol.TradeCancel); ok {
+			r.tradeCancel(ev.sess, p)
+		}
+		return false
+	case evLockManage:
+		if p, ok := ev.p4.(protocol.LockManage); ok {
+			r.lockManage(ev.sess, p)
+		}
+		return false
+	case evDoorSet:
+		if p, ok := ev.p4.(protocol.DoorSet); ok {
+			r.doorSet(ev.sess, p)
+		}
+		return false
+	case evDoorEnter:
+		if p, ok := ev.p4.(protocol.DoorEnter); ok {
+			r.doorEnter(ev.sess, p)
+		}
+		return false
+	case evSwitchWorld:
+		if p, ok := ev.p4.(protocol.SwitchWorld); ok {
+			r.switchWorld(ev.sess, p)
+		}
+		return false
+	case evStoreBuy:
+		if p, ok := ev.p4.(protocol.StoreBuy); ok {
+			r.storeBuy(ev.sess, p)
+		}
+		return false
+	case evCompress:
+		if p, ok := ev.p4.(protocol.Compress); ok {
+			r.compress(ev.sess, p)
+		}
+		return false
+	case evBroadcast:
+		for _, s := range r.sessions {
+			s.Send(ev.raw)
+		}
+		return false
 	case evFlush:
 		r.forceSave()
 		return false
@@ -521,6 +720,12 @@ func (r *Room) handle(ev event) bool {
 // ---------------------------------------------------------------- join/leave
 
 func (r *Room) join(sess SessionRef) {
+	r.joinAt(sess, "")
+}
+
+// joinAt — join, amma spawn hədəfi ilə: spawnDoorID boşdursa əsas qapı,
+// doludursa hədəf dünyada Door_ID-si uyğun gələn qapının yanı (TDD Part 4 §6).
+func (r *Room) joinAt(sess SessionRef, spawnDoorID string) {
 	id := sess.ID()
 	if _, exists := r.sessions[id]; exists {
 		return
@@ -528,12 +733,24 @@ func (r *Room) join(sess SessionRef) {
 
 	// spawn at the main door with a small deterministic offset
 	spawnX, spawnY := r.world.DoorSpawn()
+	if spawnDoorID != "" {
+		// qapı id-yə görə spawn: hədəf qapının yanı
+		for key, d := range r.world.Doors {
+			if d.DoorID == spawnDoorID {
+				dx, dy := float64(key%r.world.W), float64(key/r.world.W)
+				spawnX = dx*TileSize + TileSize/2
+				spawnY = dy*TileSize - PlayerH/2 - 2
+				break
+			}
+		}
+	}
 	spawnX += float64(int(id)%7-3) * 8.0
 	if spawnX < TileSize {
 		spawnX = TileSize
 	}
 	pl := &playerEnt{
 		name:     sess.Username(),
+		userID:   sess.UserID(),
 		state:    PlayerState{X: spawnX, Y: spawnY, FacingRight: true},
 		joinedAt: time.Now(),
 	}
@@ -605,6 +822,12 @@ func (r *Room) join(sess SessionRef) {
 			X: int16(math.Round(d.x)), Y: int16(math.Round(d.y))}.Encode())
 	}
 
+	// mövcud kilidlər (TDD Part 4 §1): klient sahə rəngləməsi üçün
+	r.sendLockInfos(sess)
+
+	// presence qeydi (TDD Part 4 §5: /find)
+	r.mgr.presenceSet(pl.userID, pl.name, r.name)
+
 	r.log.Info("player joined", "user", pl.name, "entity", id, "transport", sess.Kind(),
 		"players", len(r.players))
 }
@@ -614,9 +837,30 @@ func (r *Room) remove(id uint32) {
 		delete(r.sessions, id)
 	}
 	if pl, ok := r.players[id]; ok {
+		// Part 4: aktiv ticarət/dəvətlər təmizlənir — tərəfdaş rollback alır
+		r.cancelTradeFor(id, protocol.TradePartnerLeft)
+		r.clearInvitesFor(id)
 		r.saveInventory(pl, id)
 		delete(r.players, id)
+		r.mgr.presenceDel(pl.userID)
 		r.log.Info("player left", "user", pl.name, "entity", id, "players", len(r.players))
+	}
+	r.statPlayers.Store(int32(len(r.players)))
+	if len(r.sessions) == 0 {
+		r.emptySince = time.Now()
+	}
+}
+
+// detach — save-inventory-siz çıxarış (dünya keçidində: save əvvəl sync edilib).
+func (r *Room) detach(id uint32) {
+	if _, ok := r.sessions[id]; ok {
+		delete(r.sessions, id)
+	}
+	if pl, ok := r.players[id]; ok {
+		r.cancelTradeFor(id, protocol.TradePartnerLeft)
+		r.clearInvitesFor(id)
+		delete(r.players, id)
+		r.mgr.presenceDel(pl.userID)
 	}
 	r.statPlayers.Store(int32(len(r.players)))
 	if len(r.sessions) == 0 {
@@ -659,7 +903,7 @@ func (r *Room) hazardCheck(id uint32, pl *playerEnt, now time.Time) {
 	if now.Sub(pl.lastHazard) < hazardCooldown {
 		return
 	}
-	const hw, hh = PlayerW/2, PlayerH/2
+	const hw, hh = PlayerW / 2, PlayerH / 2
 	tx0 := int((pl.state.X - hw) / TileSize)
 	tx1 := int((pl.state.X + hw) / TileSize)
 	ty0 := int((pl.state.Y - hh) / TileSize)
@@ -692,7 +936,7 @@ func (r *Room) hazardCheck(id uint32, pl *playerEnt, now time.Time) {
 // ever ends up embedded in solid blocks, the server ejects it upwards to
 // the nearest free spot (or respawns it at the door).
 func (r *Room) unstuck(id uint32, pl *playerEnt) {
-	const hw, hh = PlayerW/2, PlayerH/2
+	const hw, hh = PlayerW / 2, PlayerH / 2
 	if !rectSolid(r.world, pl.state.X, pl.state.Y, hw, hh) {
 		return
 	}
@@ -940,6 +1184,12 @@ func (r *Room) punch(sess SessionRef, p protocol.Punch) {
 			r.mgr.punchesRejected.Add(1)
 			return
 		}
+		// TDD Part 4 §1: bitki kilid sahəsindədir → icazə zənciri
+		if !r.canBuild(pl, tx, ty) {
+			pl.lastPunch = now
+			r.denyTile(sess, tx, ty)
+			return
+		}
 		pl.lastPunch = now
 		r.harvest(sess, pl, tx, ty, plant)
 		return
@@ -948,12 +1198,40 @@ func (r *Room) punch(sess SessionRef, p protocol.Punch) {
 	block := r.world.LayerTile(layer, tx, ty)
 	hits := r.mgr.db.TileHits(block)
 
+	// --- TDD Part 4 §1: kilid blokunun ÖZ tile-ına vurulub? ---
+	if layer == LayerFG {
+		if l := r.world.LockAtTile(tx, ty); l != nil {
+			if !inReach(pl.state.X, pl.state.Y, tx, ty) {
+				pl.lastPunch = now
+				r.mgr.punchesRejected.Add(1)
+				return
+			}
+			pl.lastPunch = now
+			r.punchLock(sess, pl, tx, ty, l)
+			return
+		}
+	}
+
+	// --- TDD Part 4 §6: əsas qapıya vurulub? → dünya keçid paneli ---
+	if block == BlockDoor && layer == LayerOverlay {
+		sess.Send(protocol.DoorInfo{TileX: p.TileX, TileY: p.TileY}.Encode())
+		pl.lastPunch = now
+		return
+	}
+
 	// reach + breakability: any violation → reject with the current tile
 	// so the client's prediction rolls back (the block "reappears")
 	if !inReach(pl.state.X, pl.state.Y, tx, ty) || !r.mgr.db.TileKnown(block) || hits <= 0 {
 		pl.lastPunch = now
 		r.mgr.punchesRejected.Add(1)
 		sess.Send(protocol.BlockUpdate{TileX: p.TileX, TileY: p.TileY, Layer: layer, BlockID: block}.Encode())
+		return
+	}
+
+	// --- TDD Part 4 §1: O(1) icazə zənciri — kilid sahəsindəmi? ---
+	if !r.canBuild(pl, tx, ty) {
+		pl.lastPunch = now
+		r.denyTile(sess, tx, ty)
 		return
 	}
 
@@ -970,6 +1248,11 @@ func (r *Room) punch(sess SessionRef, p protocol.Punch) {
 		// --- break ---
 		delete(r.damage, key)
 		r.world.SetLayerTile(layer, tx, ty, BlockAir)
+		// qapı bloku qırıldı → atributları da sil (TDD Part 4 §6)
+		if r.world.DoorAt(tx, ty) != nil && r.world.LayerTile(LayerFG, tx, ty) == BlockAir {
+			r.world.SetDoorAttr(tx, ty, nil)
+			r.dirty = true
+		}
 		r.dirty = true
 		r.statDirty.Store(true)
 		r.statRev.Store(r.world.Revision)
@@ -1160,6 +1443,7 @@ type harvestDrop struct {
 //   - 1-4 blok (nadirlik artdıqca azalır),
 //   - 35% ehtimal 1 toxum,
 //   - gems şansı = 50% + rarity%, say rarity ilə artır.
+//
 // Klient nə şansı, nə nəticəni bilmir — yalnız düşən paketi görür.
 func rollHarvest(db *ItemDB, seed uint16, rng *rand.Rand) []harvestDrop {
 	def := db.Get(seed)
@@ -1205,7 +1489,7 @@ func (r *Room) spawnDrop(item uint16, count uint16, x, y float64) {
 		count:     count,
 		x:         x,
 		y:         y,
-		vx:        float64((int(r.nextDropID) % 5) - 2) * 20,
+		vx:        float64((int(r.nextDropID)%5)-2) * 20,
 		vy:        -120,
 		spawnedAt: time.Now(),
 	}
@@ -1257,8 +1541,26 @@ func (r *Room) place(sess SessionRef, p protocol.Place) {
 			reject()
 			return
 		}
+		// TDD Part 4 §1: kilid sahəsinə əkmə icazəsi
+		if !r.canBuild(pl, tx, ty) {
+			pl.lastPlace = now
+			r.mgr.placesRejected.Add(1)
+			r.denyTile(sess, tx, ty)
+			return
+		}
 		pl.lastPlace = now
 		r.plantOrSplice(sess, pl, tx, ty, p.ItemID)
+		return
+	}
+
+	// --- KİLİD: qoyma yolu (TDD Part 4 §1) ---
+	if r.mgr.db.IsLock(p.ItemID) {
+		if !inReach(pl.state.X, pl.state.Y, tx, ty) {
+			reject()
+			return
+		}
+		pl.lastPlace = now
+		r.placeLock(sess, pl, p, tx, ty)
 		return
 	}
 
@@ -1289,12 +1591,24 @@ func (r *Room) place(sess SessionRef, p protocol.Place) {
 		}
 	}
 
+	// --- TDD Part 4 §1: O(1) icazə zənciri — kilid sahəsinə qoyma ---
+	if !r.canBuild(pl, tx, ty) {
+		pl.lastPlace = now
+		r.mgr.placesRejected.Add(1)
+		r.denyTile(sess, tx, ty)
+		return
+	}
+
 	pl.lastPlace = now
 	r.world.SetLayerTile(layer, tx, ty, byte(p.ItemID))
 	// ATOMİK çıxarış — uğursuzsa blok da qoyulmur
 	if !pl.inv.RemoveItem(p.ItemID, 1) {
 		reject()
 		return
+	}
+	// qapı bloku qoyuldu → sahibi ilə atribut qeydi yaranır (TDD Part 4 §6)
+	if p.ItemID == BlockDoorItem {
+		r.world.SetDoorAttr(tx, ty, &DoorAttr{OwnerID: pl.userID, OwnerName: pl.name})
 	}
 	pl.invDirty = true
 	r.dirty = true
@@ -1316,7 +1630,7 @@ func (r *Room) playerOverlapsTile(tx, ty int) bool {
 	x1 := x0 + TileSize
 	y1 := y0 + TileSize
 	for _, pl := range r.players {
-		const hw, hh = PlayerW/2, PlayerH/2
+		const hw, hh = PlayerW / 2, PlayerH / 2
 		if pl.state.X+hw > x0 && pl.state.X-hw < x1 && pl.state.Y+hh > y0 && pl.state.Y-hh < y1 {
 			return true
 		}
